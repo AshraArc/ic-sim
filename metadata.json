@@ -1,0 +1,6 @@
+{
+  "name": "B.Tech Digital IC Trainer Kit",
+  "description": "Interactive Indian B.Tech Digital Logic IC Trainer Kit simulator with 18 74xx ICs, interactive DIP pinout diagrams, multi-pin patch wiring, dual 7-segment displays, clock/pulser, and ready-to-run lab experiments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
