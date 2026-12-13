@@ -4,6 +4,10 @@
 
 It combines a node-based circuit flow designer with a visual trainer kit: mount ICs, connect patch wires, toggle logic inputs, drive clocks, and observe LEDs and 7-segment displays in real time.
 
+## Using IC-SIM
+
+IC-SIM is designed to be used as a web app in a modern browser. Once the app is hosted, users can open its URL and use the simulator directly—no local installation or account is required. Circuit simulation runs in the browser; this repository contains the source code and instructions for running a development copy.
+
 ## Features
 
 - Flow-diagram designer with switches, clocks, LEDs, 7-segment displays, power, ground, and 74xx IC nodes
@@ -47,7 +51,7 @@ The complete IC definitions and pin mappings are maintained in `src/data/icLibra
 npm install
 ```
 
-### Run Locally
+### Run a Development Copy Locally
 
 ```bash
 npm run dev
