@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   BookOpen,
   Cable,
   Cpu,
@@ -9,6 +10,7 @@ import {
   Play,
   Plus,
   Power,
+  RefreshCw,
   RotateCcw,
   Scissors,
   ShieldCheck,
@@ -65,6 +67,10 @@ interface DragWireState {
   startX: number;
   startY: number;
   clickMode: boolean;
+  rewireWireId?: string;
+  rewireFixedEnd?: 'from' | 'to';
+  rewireColor?: string;
+  replaceWireId?: string;
 }
 
 interface UndoEntry {
@@ -148,9 +154,22 @@ export default function App() {
   const [dragWire, setDragWire] = useState<DragWireState | null>(null);
   const [hoverWireId, setHoverWireId] = useState<string | null>(null);
   const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [selectedWireToolbarPos, setSelectedWireToolbarPos] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const [replacingWireId, setReplacingWireId] = useState<string | null>(null);
   const [flowHoveredConn, setFlowHoveredConn] = useState<HoveredConnectionInfo | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ wireId: string; x: number; y: number } | null>(null);
   const [probeTip, setProbeTip] = useState<ProbeTipState | null>(null);
+
+  const pendingTrainerWireGrabRef = useRef<{
+    wireId: string;
+    end: 'from' | 'to';
+    startX: number;
+    startY: number;
+  } | null>(null);
+  const trainerWireGrabJustEndedRef = useRef(false);
 
   // Refs for mutable sequential engine state, IDs, and canvas geometry
   const seqStateRef = useRef<Record<string, SeqEntry>>({});
@@ -349,11 +368,33 @@ export default function App() {
 
       const isHover = w.id === hoverWireId;
       const isSelected = w.id === selectedWireId;
-      const isEmphasized = isHover || isSelected;
+      const isBeingRewired = dragWire?.rewireWireId === w.id;
+      const isBeingReplaced = replacingWireId === w.id;
+      const isEmphasized = isHover || isSelected || isBeingReplaced;
 
       // Shadow / Selection Glow
       ctx.lineCap = 'round';
-      if (isSelected) {
+      if (isBeingRewired) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.lineWidth = 2 * zScale;
+        ctx.setLineDash([5 * zScale, 5 * zScale]);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        curves.push({ wireId: w.id, a, b, cp1x, cp1y, cp2x, cp2y });
+        continue;
+      }
+
+      if (isBeingReplaced) {
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+        ctx.lineWidth = 8.5 * zScale;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
+        ctx.stroke();
+      } else if (isSelected) {
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
         ctx.lineWidth = 8.5 * zScale;
         ctx.beginPath();
@@ -370,33 +411,84 @@ export default function App() {
       }
 
       // Insulated wire jacket
-      ctx.strokeStyle = isSelected ? '#e0f2fe' : isHover ? '#ffffff' : w.color;
+      ctx.strokeStyle = isBeingReplaced
+        ? '#fbbf24'
+        : isSelected
+          ? '#e0f2fe'
+          : isHover
+            ? '#ffffff'
+            : w.color;
       ctx.lineWidth = (isEmphasized ? 3.5 : 2.5) * zScale;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
       ctx.stroke();
 
-      // Plug terminals
-      ctx.fillStyle = isSelected ? '#38bdf8' : isHover ? '#ffffff' : w.color;
-      const plugR = (isEmphasized ? 3.8 : 3.2) * zScale;
-      ctx.beginPath();
-      ctx.arc(a.x, a.y, plugR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(b.x, b.y, plugR, 0, Math.PI * 2);
-      ctx.fill();
+      // Plug terminals (and glowing grab handles on selected wire)
+      if (isSelected) {
+        for (const pt of [a, b]) {
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2 * zScale;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 5.5 * zScale, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#e0f2fe';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 2.2 * zScale, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.fillStyle = isBeingReplaced ? '#f59e0b' : isHover ? '#ffffff' : w.color;
+        const plugR = (isEmphasized ? 3.8 : 3.2) * zScale;
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, plugR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, plugR, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       curves.push({ wireId: w.id, a, b, cp1x, cp1y, cp2x, cp2y });
     }
 
     wireCurvesRef.current = curves;
 
+    if (selectedWireId) {
+      const selCurve = curves.find((c) => c.wireId === selectedWireId);
+      if (selCurve) {
+        const midX =
+          0.125 * selCurve.a.x +
+          0.375 * selCurve.cp1x +
+          0.375 * selCurve.cp2x +
+          0.125 * selCurve.b.x;
+        const midY =
+          0.125 * selCurve.a.y +
+          0.375 * selCurve.cp1y +
+          0.375 * selCurve.cp2y +
+          0.125 * selCurve.b.y;
+        const clampedX = Math.max(150, Math.min(wr.width - 150, midX));
+        const clampedY = Math.max(46, Math.min(wr.height - 62, midY - 26));
+        setSelectedWireToolbarPos((prev) =>
+          prev && Math.abs(prev.x - clampedX) < 1 && Math.abs(prev.y - clampedY) < 1
+            ? prev
+            : { x: clampedX, y: clampedY }
+        );
+      } else {
+        setSelectedWireToolbarPos(null);
+      }
+    } else {
+      setSelectedWireToolbarPos((prev) => (prev === null ? null : null));
+    }
+
     if (dragWire) {
       const a = getCenter(dragWire.from);
       if (a) {
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.4 * zScale;
+        ctx.strokeStyle = dragWire.replaceWireId
+          ? '#f59e0b'
+          : dragWire.rewireColor ?? '#38bdf8';
+        ctx.lineWidth = 2.6 * zScale;
         ctx.setLineDash([6 * zScale, 4 * zScale]);
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
@@ -405,7 +497,7 @@ export default function App() {
         ctx.setLineDash([]);
       }
     }
-  }, [wires, hoverWireId, selectedWireId, trimMode, dragWire, zoom]);
+  }, [wires, hoverWireId, selectedWireId, replacingWireId, trimMode, dragWire, zoom]);
 
   // Synchronous layout redraw prevents 1-frame wire lag during zoom & pan
   useLayoutEffect(() => {
@@ -422,12 +514,14 @@ export default function App() {
     return () => ro.disconnect();
   }, [redrawWires, workspaceMode]);
 
-  const hitTestWire = useCallback(
-    (mx: number, my: number): string | null => {
+  const hitTestWireDetailed = useCallback(
+    (mx: number, my: number): { wireId: string; t: number; distToA: number; distToB: number } | null => {
       const curves = wireCurvesRef.current;
-      const hitRadius = Math.max(6, Math.min(13, 8 * zoom));
+      const hitRadius = Math.max(8, Math.min(14, 9 * zoom));
       for (let idx = curves.length - 1; idx >= 0; idx--) {
         const { wireId, a, b, cp1x, cp1y, cp2x, cp2y } = curves[idx];
+        let bestDist = Infinity;
+        let bestT = 0.5;
         for (let t = 0; t <= 1; t += 0.03) {
           const mt = 1 - t;
           const bx =
@@ -440,12 +534,29 @@ export default function App() {
             3 * mt * mt * t * cp1y +
             3 * mt * t * t * cp2y +
             t * t * t * b.y;
-          if (Math.hypot(bx - mx, by - my) < hitRadius) return wireId;
+          const d = Math.hypot(bx - mx, by - my);
+          if (d < bestDist) {
+            bestDist = d;
+            bestT = t;
+          }
+        }
+        if (bestDist < hitRadius) {
+          return {
+            wireId,
+            t: bestT,
+            distToA: Math.hypot(a.x - mx, a.y - my),
+            distToB: Math.hypot(b.x - mx, b.y - my),
+          };
         }
       }
       return null;
     },
     [zoom]
+  );
+
+  const hitTestWire = useCallback(
+    (mx: number, my: number): string | null => hitTestWireDetailed(mx, my)?.wireId ?? null,
+    [hitTestWireDetailed]
   );
 
   // ── Undo Helper ────────────────────────────────────────────────────────────
@@ -493,17 +604,157 @@ export default function App() {
     });
   }, []);
 
-  // ── Circuit Mutations ──────────────────────────────────────────────────────
-  const completeWire = useCallback(
-    (fromPid: string, toPid: string) => {
+  // ── Circuit Mutations: Connect, Rewire, Replace, Delete, Recolor ───────────
+  const deleteWire = useCallback(
+    (wireId: string, reason = 'delete wire') => {
+      pushUndo(reason);
+      setWires((prev) => prev.filter((w) => w.id !== wireId));
+      setCtxMenu((cur) => (cur?.wireId === wireId ? null : cur));
+      setHoverWireId((cur) => (cur === wireId ? null : cur));
+      setSelectedWireId((cur) => (cur === wireId ? null : cur));
+      setReplacingWireId((cur) => (cur === wireId ? null : cur));
+      setStatusMsg('Patch wire removed.');
+    },
+    [pushUndo]
+  );
+
+  const recolorWire = useCallback(
+    (wireId: string, explicitColor?: string) => {
+      const target = wires.find((w) => w.id === wireId);
+      if (!target) return;
+      const curIdx = WIRE_COLORS.indexOf(target.color);
+      const nextColor = explicitColor ?? WIRE_COLORS[(curIdx + 1) % WIRE_COLORS.length];
+      pushUndo('change wire color');
+      setWires((prev) =>
+        prev.map((w) => (w.id === wireId ? { ...w, color: nextColor } : w))
+      );
+      setCtxMenu(null);
+      setStatusMsg('Updated patch cord color.');
+    },
+    [wires, pushUndo]
+  );
+
+  const startRewireWire = useCallback(
+    (
+      wireId: string,
+      endToMove: 'from' | 'to',
+      pointer?: { mx: number; my: number; clientX: number; clientY: number },
+      clickMode = true
+    ) => {
+      const wire = wires.find((w) => w.id === wireId);
+      const wrap = canvasWrapRef.current;
+      if (!wire || !wrap) return;
+      const fixedEnd: 'from' | 'to' = endToMove === 'to' ? 'from' : 'to';
+      const fixedPid = fixedEnd === 'from' ? wire.from : wire.to;
+      const movedPid = endToMove === 'to' ? wire.to : wire.from;
+
+      const wr = wrap.getBoundingClientRect();
+      let mx = pointer?.mx ?? wr.width / 2;
+      let my = pointer?.my ?? wr.height / 2;
+      if (!pointer) {
+        const el = wrap.querySelector(`[data-pid="${CSS.escape(movedPid)}"]`);
+        if (el) {
+          const er = el.getBoundingClientRect();
+          mx = er.left - wr.left + er.width / 2;
+          my = er.top - wr.top + er.height / 2;
+        }
+      }
+
+      setCtxMenu(null);
+      setReplacingWireId(null);
+      setTrimMode(false);
+      setSelectedWireId(wireId);
+      setDragWire({
+        from: fixedPid,
+        mx,
+        my,
+        startX: pointer?.clientX ?? wr.left + mx,
+        startY: pointer?.clientY ?? wr.top + my,
+        clickMode,
+        rewireWireId: wire.id,
+        rewireFixedEnd: fixedEnd,
+        rewireColor: wire.color,
+      });
+      setStatusMsg(
+        `Rewiring ${describeSocket(movedPid, ics)} (anchored at ${describeSocket(fixedPid, ics)}) — ${
+          clickMode ? 'click' : 'drop on'
+        } a new socket (Esc to cancel)`
+      );
+    },
+    [wires, ics]
+  );
+
+  const startReplaceWire = useCallback(
+    (wireId: string) => {
+      setCtxMenu(null);
       setDragWire(null);
+      setTrimMode(false);
+      setSelectedWireId(wireId);
+      setReplacingWireId(wireId);
+      setStatusMsg(
+        'Replace mode active — click or drag between two new sockets to replace the amber patch cord (Esc to cancel).'
+      );
+    },
+    []
+  );
+
+  const completeWire = useCallback(
+    (
+      fromPid: string,
+      toPid: string,
+      opts?: {
+        rewireWireId?: string;
+        rewireFixedEnd?: 'from' | 'to';
+        rewireColor?: string;
+        replaceWireId?: string;
+      }
+    ) => {
+      setDragWire(null);
+      const ignoreId = opts?.rewireWireId ?? opts?.replaceWireId;
       const exists = wires.some(
-        (w) => (w.from === fromPid && w.to === toPid) || (w.from === toPid && w.to === fromPid)
+        (w) =>
+          w.id !== ignoreId &&
+          ((w.from === fromPid && w.to === toPid) || (w.from === toPid && w.to === fromPid))
       );
       if (exists) {
         setStatusMsg('Patch cord already exists between these two sockets.');
         return;
       }
+
+      if (opts?.rewireWireId) {
+        const rewireId = opts.rewireWireId;
+        const newFrom = opts.rewireFixedEnd === 'from' ? fromPid : toPid;
+        const newTo = opts.rewireFixedEnd === 'from' ? toPid : fromPid;
+        pushUndo(`rewire ${describeSocket(newFrom, ics)} → ${describeSocket(newTo, ics)}`);
+        setWires((prev) =>
+          prev.map((w) => (w.id === rewireId ? { ...w, from: newFrom, to: newTo } : w))
+        );
+        setSelectedWireId(rewireId);
+        setStatusMsg(
+          `Rewired patch cord to ${describeSocket(newFrom, ics)} ↔ ${describeSocket(newTo, ics)}`
+        );
+        return;
+      }
+
+      if (opts?.replaceWireId) {
+        const repId = opts.replaceWireId;
+        const oldWire = wires.find((w) => w.id === repId);
+        pushUndo(`replace wire with ${describeSocket(fromPid, ics)} → ${describeSocket(toPid, ics)}`);
+        const newWire: PatchWire = {
+          id: `w_${nextWireIdRef.current++}`,
+          from: fromPid,
+          to: toPid,
+          color: oldWire?.color ?? WIRE_COLORS[colorIdxRef.current++ % WIRE_COLORS.length],
+        };
+        setWires((prev) => [...prev.filter((w) => w.id !== repId), newWire]);
+        setReplacingWireId(null);
+        setSelectedWireId(newWire.id);
+        setStatusMsg(
+          `Replaced patch cord with ${describeSocket(fromPid, ics)} ↔ ${describeSocket(toPid, ics)}`
+        );
+        return;
+      }
+
       pushUndo(`wire ${describeSocket(fromPid, ics)} → ${describeSocket(toPid, ics)}`);
       const col = WIRE_COLORS[colorIdxRef.current++ % WIRE_COLORS.length];
       const newWire: PatchWire = {
@@ -715,7 +966,12 @@ export default function App() {
         if (e.button !== 0 || isPanning || trimMode) return;
 
         if (dragWire && dragWire.clickMode && dragWire.from !== pid) {
-          completeWire(dragWire.from, pid);
+          completeWire(dragWire.from, pid, {
+            rewireWireId: dragWire.rewireWireId,
+            rewireFixedEnd: dragWire.rewireFixedEnd,
+            rewireColor: dragWire.rewireColor,
+            replaceWireId: dragWire.replaceWireId,
+          });
           return;
         }
         if (dragWire && dragWire.clickMode && dragWire.from === pid) {
@@ -734,6 +990,7 @@ export default function App() {
           startX: e.clientX,
           startY: e.clientY,
           clickMode: false,
+          replaceWireId: replacingWireId ?? undefined,
         });
         setStatusMsg(
           `Patching from ${describeSocket(pid, ics)} — click or release on target socket (Esc to cancel)`
@@ -748,7 +1005,12 @@ export default function App() {
           return;
         }
         if (pid !== dragWire.from) {
-          completeWire(dragWire.from, pid);
+          completeWire(dragWire.from, pid, {
+            rewireWireId: dragWire.rewireWireId,
+            rewireFixedEnd: dragWire.rewireFixedEnd,
+            rewireColor: dragWire.rewireColor,
+            replaceWireId: dragWire.replaceWireId,
+          });
         } else if (moved >= 6) {
           setDragWire(null);
         }
@@ -768,7 +1030,7 @@ export default function App() {
         setProbeTip(null);
       },
     }),
-    [isPanning, trimMode, dragWire, completeWire, ics]
+    [isPanning, trimMode, dragWire, replacingWireId, completeWire, ics]
   );
 
   // Native non-passive wheel & touch pinch/pan listeners on canvas stage
@@ -934,6 +1196,22 @@ export default function App() {
       const mx = e.clientX - wr.left;
       const my = e.clientY - wr.top;
 
+      // Direct grab-wire-end-to-rewire gesture on Trainer Kit
+      if (pendingTrainerWireGrabRef.current) {
+        const grab = pendingTrainerWireGrabRef.current;
+        if (Math.hypot(e.clientX - grab.startX, e.clientY - grab.startY) > 6) {
+          pendingTrainerWireGrabRef.current = null;
+          trainerWireGrabJustEndedRef.current = true;
+          startRewireWire(
+            grab.wireId,
+            grab.end,
+            { mx, my, clientX: e.clientX, clientY: e.clientY },
+            false
+          );
+          return;
+        }
+      }
+
       if (dragWire) {
         setDragWire((cur) => (cur ? { ...cur, mx, my } : null));
       } else {
@@ -943,10 +1221,16 @@ export default function App() {
     };
 
     const onUp = (e: MouseEvent) => {
+      if (pendingTrainerWireGrabRef.current) {
+        pendingTrainerWireGrabRef.current = null;
+      }
       if (isPanning) setIsPanning(false);
       if (dragWire && !dragWire.clickMode) {
         const moved = Math.hypot(e.clientX - dragWire.startX, e.clientY - dragWire.startY);
         if (moved >= 6) {
+          if (dragWire.rewireWireId) {
+            setStatusMsg('Rewire cancelled — original patch cord kept.');
+          }
           setDragWire(null);
         } else {
           setDragWire((cur) => (cur ? { ...cur, clickMode: true } : null));
@@ -986,6 +1270,7 @@ export default function App() {
         setDragWire(null);
         setTrimMode(false);
         setCtxMenu(null);
+        setReplacingWireId(null);
         setSelectedWireId(null);
       }
       if (
@@ -995,11 +1280,7 @@ export default function App() {
         selectedWireId
       ) {
         e.preventDefault();
-        pushUndo('delete selected wire');
-        setWires((prev) => prev.filter((w) => w.id !== selectedWireId));
-        setSelectedWireId(null);
-        setHoverWireId(null);
-        setStatusMsg('Removed selected patch wire.');
+        deleteWire(selectedWireId, 'delete selected wire');
       }
     };
 
@@ -1028,43 +1309,50 @@ export default function App() {
     fitView,
     workspaceMode,
     selectedWireId,
-    pushUndo,
+    startRewireWire,
+    deleteWire,
   ]);
 
   const handleWorkspaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
     setCtxMenu(null);
+    if (trainerWireGrabJustEndedRef.current) {
+      trainerWireGrabJustEndedRef.current = false;
+      return;
+    }
     if (panMovedRef.current) {
       panMovedRef.current = false;
       return;
     }
+    const target = e.target as HTMLElement;
+    if (target.closest('[data-wire-bar]')) return;
+
     const wrap = canvasWrapRef.current;
     if (!wrap) return;
     const wr = wrap.getBoundingClientRect();
     if (trimMode) {
       const hit = hitTestWire(e.clientX - wr.left, e.clientY - wr.top);
       if (hit) {
-        pushUndo('trim wire');
-        setWires((prev) => prev.filter((w) => w.id !== hit));
-        setHoverWireId(null);
-        if (selectedWireId === hit) setSelectedWireId(null);
-        setStatusMsg('Patch wire removed.');
+        deleteWire(hit, 'trim wire');
       }
       return;
     }
-    if (dragWire && dragWire.clickMode && !(e.target as HTMLElement).dataset.pid) {
+    if (dragWire && dragWire.clickMode && !target.dataset.pid) {
+      const wasRewire = !!dragWire.rewireWireId;
       setDragWire(null);
-      setStatusMsg('Wiring cancelled.');
+      setStatusMsg(wasRewire ? 'Rewire cancelled — original patch cord kept.' : 'Wiring cancelled.');
       return;
     }
-    const target = e.target as HTMLElement;
     if (!target.closest('button, input, select, [data-pid]')) {
       const hit = hitTestWire(e.clientX - wr.left, e.clientY - wr.top);
       if (hit) {
         setSelectedWireId(hit);
         setPinPanelOpen(true);
-        setStatusMsg('Selected patch wire — inspecting connected pins in Datasheet (Del to remove).');
+        setStatusMsg(
+          'Selected patch cord — drag either end to rewire, double-click/Del to delete, or use floating actions.'
+        );
       } else {
         setSelectedWireId(null);
+        setReplacingWireId(null);
       }
     }
   };
@@ -1082,6 +1370,7 @@ export default function App() {
     const hit = hitTestWire(e.clientX - wr.left, e.clientY - wr.top);
     if (hit) {
       e.preventDefault();
+      setSelectedWireId(hit);
       setCtxMenu({ wireId: hit, x: e.clientX, y: e.clientY });
     }
   };
@@ -1317,16 +1606,32 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              const activeFlowPreset = FLOW_PRESETS.find((p) => p.id === selectedFlowPresetId);
+              const activeTrainerExp = LAB_EXPERIMENTS.find((e) => e.id === selectedExpId);
+              const sheetTitle =
+                workspaceMode === 'flow'
+                  ? activeFlowPreset?.label ?? 'Custom Circuit Design'
+                  : activeExpTitle;
+              const sheetDesc =
+                workspaceMode === 'flow'
+                  ? activeFlowPreset?.description
+                  : activeTrainerExp?.instruction;
               downloadLabSheet({
+                workspaceMode,
+                flowNodes,
+                flowEdges,
                 ics,
                 wires,
                 powered,
+                strictPower,
                 inStates,
                 outStates: sim.outStates,
-                experimentTitle: activeExpTitle,
-              })
-            }
+                experimentTitle: sheetTitle,
+                experimentDescription: sheetDesc,
+              });
+              setStatusMsg(`Downloaded complete Lab Observation Sheet for "${sheetTitle}".`);
+            }}
             className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-emerald-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
           >
             <Download className="h-3.5 w-3.5" />
@@ -1499,10 +1804,52 @@ export default function App() {
           <div
             ref={canvasWrapRef}
             onClick={handleWorkspaceClick}
+            onDoubleClick={(e) => {
+              const target = e.target as HTMLElement;
+              if (target.closest('button, input, select, [data-pid], [data-wire-bar]')) return;
+              const wrap = canvasWrapRef.current;
+              if (!wrap) return;
+              const wr = wrap.getBoundingClientRect();
+              const hit = hitTestWire(e.clientX - wr.left, e.clientY - wr.top);
+              if (hit) {
+                e.preventDefault();
+                e.stopPropagation();
+                deleteWire(hit, 'double-click delete wire');
+              }
+            }}
             onContextMenu={handleWorkspaceContextMenu}
             onMouseDown={(e) => {
               const target = e.target as HTMLElement;
+              if (target.closest('[data-wire-bar]')) return;
               const isInteractive = !!target.closest('button, input, select, [data-pid]');
+
+              // Direct gesture: grab any patch cord & drag >6px to unplug and rewire its nearest end
+              if (
+                e.button === 0 &&
+                !trimMode &&
+                !dragWire &&
+                !isInteractive &&
+                !e.altKey &&
+                !spacePressed
+              ) {
+                const wrap = canvasWrapRef.current;
+                if (wrap) {
+                  const wr = wrap.getBoundingClientRect();
+                  const hit = hitTestWireDetailed(e.clientX - wr.left, e.clientY - wr.top);
+                  if (hit) {
+                    e.preventDefault();
+                    setCtxMenu(null);
+                    pendingTrainerWireGrabRef.current = {
+                      wireId: hit.wireId,
+                      end: hit.distToA < hit.distToB ? 'from' : 'to',
+                      startX: e.clientX,
+                      startY: e.clientY,
+                    };
+                    return;
+                  }
+                }
+              }
+
               const wantsPan =
                 e.button === 1 ||
                 (e.button === 0 && (e.altKey || spacePressed)) ||
@@ -1525,16 +1872,109 @@ export default function App() {
                 ? 'cursor-grabbing'
                 : spacePressed
                   ? 'cursor-grab'
-                  : trimMode
+                  : trimMode || dragWire
                     ? 'cursor-crosshair'
-                    : 'cursor-default'
+                    : hoverWireId
+                      ? 'cursor-pointer'
+                      : 'cursor-default'
             }`}
           >
             {/* Wire Canvas Overlay */}
             <canvas
-            ref={canvasRef}
-            className="pointer-events-none absolute inset-0 z-30"
-          />
+              ref={canvasRef}
+              className="pointer-events-none absolute inset-0 z-30"
+            />
+
+            {/* Replace Wire Mode Banner */}
+            {replacingWireId && (
+              <div
+                data-wire-bar="true"
+                className="absolute top-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-md border border-amber-500/60 bg-[#1a1408]/95 px-3 py-1.5 shadow-xl backdrop-blur"
+              >
+                <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-mono text-[11px] font-semibold text-amber-200">
+                  Replace Mode — click or drag between two sockets to replace the amber cord
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplacingWireId(null);
+                    setDragWire(null);
+                    setStatusMsg('Replace mode cancelled.');
+                  }}
+                  className="cursor-pointer rounded border border-amber-500/40 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300 hover:bg-amber-500/20"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
+            {/* Floating Selected-Wire Action Bar */}
+            {selectedWireId &&
+              selectedWireToolbarPos &&
+              !dragWire &&
+              !trimMode &&
+              !replacingWireId &&
+              (() => {
+                const selWire = wires.find((w) => w.id === selectedWireId);
+                if (!selWire) return null;
+                return (
+                  <div
+                    data-wire-bar="true"
+                    style={{ left: selectedWireToolbarPos.x, top: selectedWireToolbarPos.y }}
+                    className="absolute z-40 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-md border border-sky-500/50 bg-[#0b1322]/95 p-1 shadow-[0_8px_24px_rgba(0,0,0,0.65)] backdrop-blur"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => startRewireWire(selWire.id, 'from', undefined, true)}
+                      title={`Rewire End A (${describeSocket(selWire.from, ics)})`}
+                      className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-sky-200 transition-colors hover:bg-sky-500/20 hover:text-white"
+                    >
+                      <ArrowLeftRight className="h-3 w-3 text-sky-400" />
+                      Rewire A
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startRewireWire(selWire.id, 'to', undefined, true)}
+                      title={`Rewire End B (${describeSocket(selWire.to, ics)})`}
+                      className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/20 hover:text-white"
+                    >
+                      <ArrowLeftRight className="h-3 w-3 text-emerald-400" />
+                      Rewire B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startReplaceWire(selWire.id)}
+                      title="Replace this patch cord with a fresh socket-to-socket connection"
+                      className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/20 hover:text-white"
+                    >
+                      <RefreshCw className="h-3 w-3 text-amber-400" />
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => recolorWire(selWire.id)}
+                      title="Cycle wire color"
+                      className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded hover:bg-slate-800"
+                    >
+                      <span
+                        style={{ backgroundColor: selWire.color }}
+                        className="h-3 w-3 rounded-full border border-white/60"
+                      />
+                    </button>
+                    <div className="mx-0.5 h-4 w-px bg-slate-700" />
+                    <button
+                      type="button"
+                      onClick={() => deleteWire(selWire.id, 'delete selected wire')}
+                      title="Delete this wire (Del / Double-click)"
+                      className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-red-400 transition-colors hover:bg-red-500/20 hover:text-red-200"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Delete
+                    </button>
+                  </div>
+                );
+              })()}
 
           {/* Transformed Trainer Kit World */}
           <div
@@ -2055,7 +2495,7 @@ export default function App() {
           <div className="flex shrink-0 items-center justify-between gap-4 border-t border-slate-800 bg-[#0c1320] px-3.5 py-1.5">
             <span className="truncate font-mono text-[11px] text-sky-200">{statusMsg}</span>
             <span className="hidden shrink-0 font-mono text-[10px] text-slate-400 lg:inline">
-              2-finger pinch to zoom · 2-finger drag or Space+Drag to navigate · Click or Drag sockets to wire
+              Drag wire ends to rewire · Double-click wire to delete · Click wire for Rewire / Replace · Right-click for options
             </span>
           </div>
         </div>
@@ -2102,33 +2542,71 @@ export default function App() {
       )}
 
       {/* ── Right-Click Wire Context Menu ── */}
-      {ctxMenu && (
-        <div
-          style={{ left: ctxMenu.x + 2, top: ctxMenu.y + 2 }}
-          className="fixed z-50 min-w-[150px] rounded-md border border-slate-700 bg-[#0f172a] py-1 shadow-xl"
-        >
-          <button
-            type="button"
-            onClick={() => {
-              pushUndo('delete wire');
-              setWires((prev) => prev.filter((w) => w.id !== ctxMenu.wireId));
-              setCtxMenu(null);
-              setHoverWireId(null);
-              setStatusMsg('Patch wire deleted.');
-            }}
-            className="block w-full cursor-pointer px-3.5 py-1.5 text-left text-xs font-medium text-red-400 hover:bg-red-500/15"
-          >
-            Remove this wire
-          </button>
-          <button
-            type="button"
-            onClick={() => setCtxMenu(null)}
-            className="block w-full cursor-pointer px-3.5 py-1.5 text-left text-xs text-slate-300 hover:bg-slate-800"
-          >
-            Cancel
-          </button>
-        </div>
-      )}
+      {ctxMenu &&
+        (() => {
+          const ctxWire = wires.find((w) => w.id === ctxMenu.wireId);
+          return (
+            <div
+              style={{ left: ctxMenu.x + 2, top: ctxMenu.y + 2 }}
+              className="fixed z-50 min-w-[215px] rounded-md border border-slate-700 bg-[#0f172a] py-1 shadow-xl"
+            >
+              <button
+                type="button"
+                onClick={() => startRewireWire(ctxMenu.wireId, 'from', undefined, true)}
+                className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-sky-300 hover:bg-sky-500/15"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  Rewire {ctxWire ? describeSocket(ctxWire.from, ics) : 'End A'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startRewireWire(ctxMenu.wireId, 'to', undefined, true)}
+                className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-emerald-300 hover:bg-emerald-500/15"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  Rewire {ctxWire ? describeSocket(ctxWire.to, ics) : 'End B'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startReplaceWire(ctxMenu.wireId)}
+                className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+              >
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                Replace patch cord
+              </button>
+              <div className="my-1 border-t border-slate-800 px-3.5 py-1.5">
+                <div className="mb-1 font-mono text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                  Wire Color
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {WIRE_COLORS.slice(0, 8).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => recolorWire(ctxMenu.wireId, c)}
+                      style={{ backgroundColor: c }}
+                      aria-label={`Set wire color ${c}`}
+                      className="h-4 w-4 cursor-pointer rounded-full border border-white/50 transition-transform hover:scale-125"
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="my-1 border-t border-slate-800" />
+              <button
+                type="button"
+                onClick={() => deleteWire(ctxMenu.wireId, 'delete wire')}
+                className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-red-400 hover:bg-red-500/15"
+              >
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                Delete wire
+              </button>
+            </div>
+          );
+        })()}
     </div>
   );
 }

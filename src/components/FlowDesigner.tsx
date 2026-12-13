@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeftRight,
   Cable,
   Clock,
   Cpu,
@@ -11,6 +12,7 @@ import {
   Lightbulb,
   Maximize2,
   Play,
+  RefreshCw,
   RotateCcw,
   Scissors,
   Square,
@@ -149,7 +151,12 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
   const [trimMode, setTrimMode] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [selectedEdgeToolbarPos, setSelectedEdgeToolbarPos] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
   const [hoverEdgeId, setHoverEdgeId] = useState<string | null>(null);
+  const [replacingEdgeId, setReplacingEdgeId] = useState<string | null>(null);
   const [ctxEdge, setCtxEdge] = useState<{ edgeId: string; x: number; y: number } | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
@@ -172,6 +179,9 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
     startX: number;
     startY: number;
     clickMode: boolean;
+    rewireEdgeId?: string;
+    rewireColor?: string;
+    replaceEdgeId?: string;
   } | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -180,6 +190,13 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
   const seqStateRef = useRef<Record<string, SeqEntry>>({});
   const panStartRef = useRef({ x: 0, y: 0, startClientX: 0, startClientY: 0 });
   const panMovedRef = useRef(false);
+  const pendingWireGrabRef = useRef<{
+    edgeId: string;
+    end: 'from' | 'to';
+    startX: number;
+    startY: number;
+  } | null>(null);
+  const wireGrabJustEndedRef = useRef(false);
   const dragUndoPushedRef = useRef(false);
   const touchPinchRef = useRef<{
     dist: number;
@@ -428,13 +445,35 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
 
       const isHover = e.id === hoverEdgeId;
       const isSelected = e.id === selectedEdgeId;
-      const isEmphasized = isHover || isSelected;
+      const isBeingRewired = dragPipe?.rewireEdgeId === e.id;
+      const isBeingReplaced = replacingEdgeId === e.id;
+      const isEmphasized = isHover || isSelected || isBeingReplaced;
       const sig = getPortSignal(e.fromNodeId, e.fromPortId);
       const isLiveHigh = showOutputs && sig === 1;
 
       // Subtle glow / shadow
       ctx.lineCap = 'round';
-      if (isSelected) {
+      if (isBeingRewired) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.lineWidth = 2 * zScale;
+        ctx.setLineDash([5 * zScale, 5 * zScale]);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        curves.push({ edgeId: e.id, a, b, cp1x, cp1y, cp2x, cp2y });
+        continue;
+      }
+
+      if (isBeingReplaced) {
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+        ctx.lineWidth = 8.5 * zScale;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
+        ctx.stroke();
+      } else if (isSelected) {
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
         ctx.lineWidth = 8.5 * zScale;
         ctx.beginPath();
@@ -458,15 +497,17 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       }
 
       // Main Fusion-style pipe
-      ctx.strokeStyle = isSelected
-        ? '#e0f2fe'
-        : isHover
-          ? '#ffffff'
-          : showOutputs
-            ? isLiveHigh
-              ? '#f87171'
-              : '#475569'
-            : e.color;
+      ctx.strokeStyle = isBeingReplaced
+        ? '#fbbf24'
+        : isSelected
+          ? '#e0f2fe'
+          : isHover
+            ? '#ffffff'
+            : showOutputs
+              ? isLiveHigh
+                ? '#f87171'
+                : '#475569'
+              : e.color;
       ctx.lineWidth = (isEmphasized ? 3.5 : isLiveHigh ? 2.8 : 2.2) * zScale;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
@@ -476,23 +517,78 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       // Direction indicator midpoint dot
       const midX = 0.125 * a.x + 0.375 * cp1x + 0.375 * cp2x + 0.125 * b.x;
       const midY = 0.125 * a.y + 0.375 * cp1y + 0.375 * cp2y + 0.125 * b.y;
-      ctx.fillStyle = isSelected ? '#38bdf8' : isHover ? '#ffffff' : isLiveHigh ? '#fca5a5' : e.color;
+      ctx.fillStyle = isBeingReplaced
+        ? '#f59e0b'
+        : isSelected
+          ? '#38bdf8'
+          : isHover
+            ? '#ffffff'
+            : isLiveHigh
+              ? '#fca5a5'
+              : e.color;
       ctx.beginPath();
       ctx.arc(midX, midY, (isEmphasized ? 3.2 : 2.5) * zScale, 0, Math.PI * 2);
       ctx.fill();
+
+      // Glowing grab handles at both ends of a selected pipe so user sees it can be unplugged/rewired
+      if (isSelected) {
+        for (const pt of [a, b]) {
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2 * zScale;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 5.5 * zScale, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#e0f2fe';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 2.2 * zScale, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
 
       curves.push({ edgeId: e.id, a, b, cp1x, cp1y, cp2x, cp2y });
     }
 
     edgeCurvesRef.current = curves;
 
+    // Position the floating action bar near the selected pipe's midpoint (clamped within stage)
+    if (selectedEdgeId) {
+      const selCurve = curves.find((c) => c.edgeId === selectedEdgeId);
+      if (selCurve) {
+        const midX =
+          0.125 * selCurve.a.x +
+          0.375 * selCurve.cp1x +
+          0.375 * selCurve.cp2x +
+          0.125 * selCurve.b.x;
+        const midY =
+          0.125 * selCurve.a.y +
+          0.375 * selCurve.cp1y +
+          0.375 * selCurve.cp2y +
+          0.125 * selCurve.b.y;
+        const clampedX = Math.max(150, Math.min(sr.width - 150, midX));
+        const clampedY = Math.max(46, Math.min(sr.height - 62, midY - 26));
+        setSelectedEdgeToolbarPos((prev) =>
+          prev && Math.abs(prev.x - clampedX) < 1 && Math.abs(prev.y - clampedY) < 1
+            ? prev
+            : { x: clampedX, y: clampedY }
+        );
+      } else {
+        setSelectedEdgeToolbarPos(null);
+      }
+    } else {
+      setSelectedEdgeToolbarPos((prev) => (prev === null ? null : null));
+    }
+
     if (dragPipe) {
       const a = getPortPos(dragPipe.fromNodeId, dragPipe.fromPortId);
       if (a) {
         const sign = dragPipe.fromSide === 'right' ? 1 : -1;
         const bend = Math.max(42 * zScale, Math.abs(dragPipe.mx - a.x) * 0.38);
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.4 * zScale;
+        ctx.strokeStyle = dragPipe.replaceEdgeId
+          ? '#f59e0b'
+          : dragPipe.rewireColor ?? '#38bdf8';
+        ctx.lineWidth = 2.6 * zScale;
         ctx.setLineDash([6 * zScale, 4 * zScale]);
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
@@ -508,7 +604,17 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
         ctx.setLineDash([]);
       }
     }
-  }, [edges, hoverEdgeId, selectedEdgeId, trimMode, dragPipe, viewport.zoom, showOutputs, getPortSignal]);
+  }, [
+    edges,
+    hoverEdgeId,
+    selectedEdgeId,
+    replacingEdgeId,
+    trimMode,
+    dragPipe,
+    viewport.zoom,
+    showOutputs,
+    getPortSignal,
+  ]);
 
   useLayoutEffect(() => {
     redrawPipes();
@@ -522,12 +628,14 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
     return () => ro.disconnect();
   }, [redrawPipes]);
 
-  const hitTestEdge = useCallback(
-    (mx: number, my: number): string | null => {
+  const hitTestEdgeDetailed = useCallback(
+    (mx: number, my: number): { edgeId: string; t: number; distToA: number; distToB: number } | null => {
       const curves = edgeCurvesRef.current;
-      const r = Math.max(8, Math.min(15, 10 * viewport.zoom));
+      const r = Math.max(9, Math.min(16, 11 * viewport.zoom));
       for (let i = curves.length - 1; i >= 0; i--) {
         const { edgeId, a, b, cp1x, cp1y, cp2x, cp2y } = curves[i];
+        let bestDist = Infinity;
+        let bestT = 0.5;
         for (let t = 0; t <= 1; t += 0.025) {
           const mt = 1 - t;
           const bx =
@@ -540,12 +648,29 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
             3 * mt * mt * t * cp1y +
             3 * mt * t * t * cp2y +
             t * t * t * b.y;
-          if (Math.hypot(bx - mx, by - my) < r) return edgeId;
+          const d = Math.hypot(bx - mx, by - my);
+          if (d < bestDist) {
+            bestDist = d;
+            bestT = t;
+          }
+        }
+        if (bestDist < r) {
+          return {
+            edgeId,
+            t: bestT,
+            distToA: Math.hypot(a.x - mx, a.y - my),
+            distToB: Math.hypot(b.x - mx, b.y - my),
+          };
         }
       }
       return null;
     },
     [viewport.zoom]
+  );
+
+  const hitTestEdge = useCallback(
+    (mx: number, my: number): string | null => hitTestEdgeDetailed(mx, my)?.edgeId ?? null,
+    [hitTestEdgeDetailed]
   );
 
   // Sync hovered or selected pipe's connected pin(s) to the right-side Datasheet inspector
@@ -745,7 +870,114 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
     };
   }, [zoomAt, clampViewport]);
 
-  // ── Connect Flow Ports ─────────────────────────────────────────────────────
+  // ── Pipe Mutations: Connect, Rewire, Replace, Delete, Recolor ──────────────
+  const deleteEdge = useCallback(
+    (edgeId: string, reason = 'remove signal pipe') => {
+      onPushUndo(reason);
+      onChangeEdges((prev) => prev.filter((ed) => ed.id !== edgeId));
+      setCtxEdge((cur) => (cur?.edgeId === edgeId ? null : cur));
+      setHoverEdgeId((cur) => (cur === edgeId ? null : cur));
+      setSelectedEdgeId((cur) => (cur === edgeId ? null : cur));
+      setReplacingEdgeId((cur) => (cur === edgeId ? null : cur));
+      onStatusMsg('Removed signal pipe.');
+    },
+    [onChangeEdges, onPushUndo, onStatusMsg]
+  );
+
+  const recolorEdge = useCallback(
+    (edgeId: string, explicitColor?: string) => {
+      const target = edges.find((e) => e.id === edgeId);
+      if (!target) return;
+      const curIdx = WIRE_COLORS.indexOf(target.color);
+      const nextColor = explicitColor ?? WIRE_COLORS[(curIdx + 1) % WIRE_COLORS.length];
+      onPushUndo('change pipe color');
+      onChangeEdges((prev) =>
+        prev.map((ed) => (ed.id === edgeId ? { ...ed, color: nextColor } : ed))
+      );
+      setCtxEdge(null);
+      onStatusMsg('Updated signal pipe color.');
+    },
+    [edges, onChangeEdges, onPushUndo, onStatusMsg]
+  );
+
+  const startRewireEdge = useCallback(
+    (
+      edgeId: string,
+      endToMove: 'from' | 'to',
+      pointer?: { mx: number; my: number; clientX: number; clientY: number },
+      clickMode = true
+    ) => {
+      const edge = edges.find((e) => e.id === edgeId);
+      const stage = stageRef.current;
+      if (!edge || !stage) return;
+
+      // Keep the opposite end anchored while the chosen end floats with the cursor
+      const anchorNodeId = endToMove === 'to' ? edge.fromNodeId : edge.toNodeId;
+      const anchorPortId = endToMove === 'to' ? edge.fromPortId : edge.toPortId;
+      const anchorDir: 'in' | 'out' = endToMove === 'to' ? 'out' : 'in';
+
+      const sr = stage.getBoundingClientRect();
+      const anchorEl = stage.querySelector(
+        `[data-fport="${CSS.escape(`${anchorNodeId}:${anchorPortId}`)}"]`
+      );
+      const sideAttr = anchorEl?.getAttribute('data-fside');
+      const fromSide: 'left' | 'right' = sideAttr === 'left' ? 'left' : 'right';
+
+      let mx = pointer?.mx ?? sr.width / 2;
+      let my = pointer?.my ?? sr.height / 2;
+      if (!pointer) {
+        const movedKey =
+          endToMove === 'to'
+            ? `${edge.toNodeId}:${edge.toPortId}`
+            : `${edge.fromNodeId}:${edge.fromPortId}`;
+        const movedEl = stage.querySelector(`[data-fport="${CSS.escape(movedKey)}"]`);
+        if (movedEl) {
+          const mr = movedEl.getBoundingClientRect();
+          mx = mr.left - sr.left + mr.width / 2;
+          my = mr.top - sr.top + mr.height / 2;
+        }
+      }
+
+      setCtxEdge(null);
+      setReplacingEdgeId(null);
+      setTrimMode(false);
+      setSelectedEdgeId(edgeId);
+      setDragPipe({
+        fromNodeId: anchorNodeId,
+        fromPortId: anchorPortId,
+        fromDir: anchorDir,
+        fromSide,
+        mx,
+        my,
+        startX: pointer?.clientX ?? sr.left + mx,
+        startY: pointer?.clientY ?? sr.top + my,
+        clickMode,
+        rewireEdgeId: edge.id,
+        rewireColor: edge.color,
+      });
+      onStatusMsg(
+        `Rewiring ${endToMove === 'from' ? 'Source (From)' : 'Target (To)'} end — ${
+          clickMode ? 'click' : 'drop on'
+        } a compatible ${endToMove === 'from' ? 'Output / Source' : 'Input / Control'} pin (Esc to cancel)`
+      );
+    },
+    [edges, onStatusMsg]
+  );
+
+  const startReplaceEdge = useCallback(
+    (edgeId: string) => {
+      setCtxEdge(null);
+      setDragPipe(null);
+      setTrimMode(false);
+      setSelectedEdgeId(edgeId);
+      setReplacingEdgeId(edgeId);
+      onStatusMsg(
+        'Replace mode active — drag or click a new Source → Target pin pair to replace the amber pipe (Esc to cancel).'
+      );
+    },
+    [onStatusMsg]
+  );
+
   const completePipe = useCallback(
     (
       aNodeId: string,
@@ -753,7 +985,8 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       aDir: 'in' | 'out',
       bNodeId: string,
       bPortId: string,
-      bDir: 'in' | 'out'
+      bDir: 'in' | 'out',
+      opts?: { rewireEdgeId?: string; rewireColor?: string; replaceEdgeId?: string }
     ) => {
       setDragPipe(null);
       if (aNodeId === bNodeId && aPortId === bPortId) return;
@@ -766,8 +999,10 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       const toNodeId = aDir === 'in' ? aNodeId : bNodeId;
       const toPortId = aDir === 'in' ? aPortId : bPortId;
 
+      const ignoreId = opts?.rewireEdgeId ?? opts?.replaceEdgeId;
       const exists = edges.some(
         (e) =>
+          e.id !== ignoreId &&
           e.fromNodeId === fromNodeId &&
           e.fromPortId === fromPortId &&
           e.toNodeId === toNodeId &&
@@ -777,7 +1012,66 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
         onStatusMsg('Signal pipe already exists between these two ports.');
         return;
       }
-      onPushUndo('connect signal pipe');
+
+      // Single-driver auto-replace: if destination Input port already has another incoming pipe, replace it cleanly
+      const conflictingIncoming = edges.filter(
+        (e) => e.id !== ignoreId && e.toNodeId === toNodeId && e.toPortId === toPortId
+      );
+
+      if (opts?.rewireEdgeId) {
+        const rewireId = opts.rewireEdgeId;
+        onPushUndo('rewire signal pipe');
+        onChangeEdges((prev) =>
+          prev
+            .filter(
+              (ed) =>
+                ed.id === rewireId ||
+                !(ed.toNodeId === toNodeId && ed.toPortId === toPortId)
+            )
+            .map((ed) =>
+              ed.id === rewireId
+                ? { ...ed, fromNodeId, fromPortId, toNodeId, toPortId }
+                : ed
+            )
+        );
+        setSelectedEdgeId(rewireId);
+        onStatusMsg(
+          conflictingIncoming.length > 0
+            ? 'Rewired signal pipe and replaced previous input connection.'
+            : 'Rewired signal pipe.'
+        );
+        return;
+      }
+
+      if (opts?.replaceEdgeId) {
+        const repId = opts.replaceEdgeId;
+        const oldEdge = edges.find((e) => e.id === repId);
+        onPushUndo('replace signal pipe');
+        const newEdge: FlowEdge = {
+          id: `fe_${nextEdgeSeqRef.current++}`,
+          fromNodeId,
+          fromPortId,
+          toNodeId,
+          toPortId,
+          color: oldEdge?.color ?? WIRE_COLORS[colorIdxRef.current++ % WIRE_COLORS.length],
+        };
+        onChangeEdges((prev) => [
+          ...prev.filter(
+            (ed) =>
+              ed.id !== repId &&
+              !(ed.toNodeId === toNodeId && ed.toPortId === toPortId)
+          ),
+          newEdge,
+        ]);
+        setReplacingEdgeId(null);
+        setSelectedEdgeId(newEdge.id);
+        onStatusMsg('Replaced signal pipe with new connection.');
+        return;
+      }
+
+      onPushUndo(
+        conflictingIncoming.length > 0 ? 'replace input connection' : 'connect signal pipe'
+      );
       const col = WIRE_COLORS[colorIdxRef.current++ % WIRE_COLORS.length];
       const newEdge: FlowEdge = {
         id: `fe_${nextEdgeSeqRef.current++}`,
@@ -787,8 +1081,15 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
         toPortId,
         color: col,
       };
-      onChangeEdges((prev) => [...prev, newEdge]);
-      onStatusMsg('Connected signal flow pipe.');
+      onChangeEdges((prev) => [
+        ...prev.filter((ed) => !(ed.toNodeId === toNodeId && ed.toPortId === toPortId)),
+        newEdge,
+      ]);
+      onStatusMsg(
+        conflictingIncoming.length > 0
+          ? 'Replaced existing wire on input pin with new connection.'
+          : 'Connected signal flow pipe.'
+      );
     },
     [edges, onChangeEdges, onPushUndo, onStatusMsg]
   );
@@ -830,6 +1131,22 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       const mx = e.clientX - sr.left;
       const my = e.clientY - sr.top;
 
+      // Direct wire grab-to-rewire gesture: dragging > 6px on a wire detaches the nearest end!
+      if (pendingWireGrabRef.current) {
+        const grab = pendingWireGrabRef.current;
+        if (Math.hypot(e.clientX - grab.startX, e.clientY - grab.startY) > 6) {
+          pendingWireGrabRef.current = null;
+          wireGrabJustEndedRef.current = true;
+          startRewireEdge(
+            grab.edgeId,
+            grab.end,
+            { mx, my, clientX: e.clientX, clientY: e.clientY },
+            false
+          );
+          return;
+        }
+      }
+
       if (dragPipe) {
         setDragPipe((cur) => (cur ? { ...cur, mx, my } : null));
       } else {
@@ -839,6 +1156,9 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
     };
 
     const onUp = (e: MouseEvent) => {
+      if (pendingWireGrabRef.current) {
+        pendingWireGrabRef.current = null;
+      }
       if (draggingNode) {
         setDraggingNode(null);
         dragUndoPushedRef.current = false;
@@ -847,6 +1167,9 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       if (dragPipe && !dragPipe.clickMode) {
         const moved = Math.hypot(e.clientX - dragPipe.startX, e.clientY - dragPipe.startY);
         if (moved >= 6) {
+          if (dragPipe.rewireEdgeId) {
+            onStatusMsg('Rewire cancelled — original pipe kept.');
+          }
           setDragPipe(null);
         } else {
           setDragPipe((cur) => (cur ? { ...cur, clickMode: true } : null));
@@ -865,15 +1188,12 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
         setDragPipe(null);
         setTrimMode(false);
         setCtxEdge(null);
+        setReplacingEdgeId(null);
         setSelectedEdgeId(null);
       }
       if ((e.key === 'Delete' || e.key === 'Backspace') && !inInput && selectedEdgeId) {
         e.preventDefault();
-        onPushUndo('remove selected pipe');
-        onChangeEdges((prev) => prev.filter((ed) => ed.id !== selectedEdgeId));
-        setSelectedEdgeId(null);
-        setHoverEdgeId(null);
-        onStatusMsg('Removed selected signal pipe.');
+        deleteEdge(selectedEdgeId, 'remove selected pipe');
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -902,6 +1222,8 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
     hitTestEdge,
     clampViewport,
     selectedEdgeId,
+    startRewireEdge,
+    deleteEdge,
   ]);
 
   // ── Quick Add Non-IC Blocks ────────────────────────────────────────────────
@@ -1203,6 +1525,37 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
             const target = e.target as HTMLElement;
             const onNode = !!target.closest('[data-fnode]');
             const onPort = !!target.closest('[data-fport]');
+            const onWireBar = !!target.closest('[data-wire-bar]');
+            if (onWireBar) return;
+
+            // Check if grabbing an existing wire directly to unplug & rewire it!
+            if (
+              e.button === 0 &&
+              !trimMode &&
+              !dragPipe &&
+              !onPort &&
+              !e.altKey &&
+              !spacePressed &&
+              !target.closest('button, input, select')
+            ) {
+              const stage = stageRef.current;
+              if (stage) {
+                const sr = stage.getBoundingClientRect();
+                const hit = hitTestEdgeDetailed(e.clientX - sr.left, e.clientY - sr.top);
+                if (hit && (!onNode || hit.distToA < 18 || hit.distToB < 18)) {
+                  e.preventDefault();
+                  setCtxEdge(null);
+                  pendingWireGrabRef.current = {
+                    edgeId: hit.edgeId,
+                    end: hit.distToA < hit.distToB ? 'from' : 'to',
+                    startX: e.clientX,
+                    startY: e.clientY,
+                  };
+                  return;
+                }
+              }
+            }
+
             const wantsPan =
               e.button === 1 ||
               (e.button === 0 && (e.altKey || spacePressed)) ||
@@ -1220,40 +1573,59 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
               };
             }
           }}
+          onDoubleClick={(e) => {
+            const target = e.target as HTMLElement;
+            if (target.closest('[data-fport], [data-wire-bar], button, input, select')) return;
+            const stage = stageRef.current;
+            if (!stage) return;
+            const sr = stage.getBoundingClientRect();
+            const hit = hitTestEdge(e.clientX - sr.left, e.clientY - sr.top);
+            if (hit) {
+              e.preventDefault();
+              e.stopPropagation();
+              deleteEdge(hit, 'double-click delete pipe');
+            }
+          }}
           onClick={(e) => {
             setCtxEdge(null);
+            if (wireGrabJustEndedRef.current) {
+              wireGrabJustEndedRef.current = false;
+              return;
+            }
             if (panMovedRef.current) {
               panMovedRef.current = false;
               return;
             }
+            const target = e.target as HTMLElement;
+            if (target.closest('[data-wire-bar]')) return;
+
             const stage = stageRef.current;
             if (!stage) return;
             const sr = stage.getBoundingClientRect();
             if (trimMode) {
               const hit = hitTestEdge(e.clientX - sr.left, e.clientY - sr.top);
               if (hit) {
-                onPushUndo('trim signal pipe');
-                onChangeEdges((prev) => prev.filter((ed) => ed.id !== hit));
-                setHoverEdgeId(null);
-                if (selectedEdgeId === hit) setSelectedEdgeId(null);
-                onStatusMsg('Removed signal pipe.');
+                deleteEdge(hit, 'trim signal pipe');
               }
               return;
             }
-            if (dragPipe && dragPipe.clickMode && !(e.target as HTMLElement).closest('[data-fport]')) {
+            if (dragPipe && dragPipe.clickMode && !target.closest('[data-fport]')) {
+              const wasRewire = !!dragPipe.rewireEdgeId;
               setDragPipe(null);
-              onStatusMsg('Pipe connection cancelled.');
+              onStatusMsg(wasRewire ? 'Rewire cancelled — original pipe kept.' : 'Pipe connection cancelled.');
               return;
             }
-            const target = e.target as HTMLElement;
             if (!target.closest('[data-fport], button, input, select')) {
               const hit = hitTestEdge(e.clientX - sr.left, e.clientY - sr.top);
               if (hit) {
                 setSelectedEdgeId(hit);
                 setSelectedNodeId(null);
-                onStatusMsg('Selected signal pipe — inspecting connected pins in Datasheet (Del to remove).');
+                onStatusMsg(
+                  'Selected pipe — drag either end to rewire, double-click/Del to delete, or use floating actions.'
+                );
               } else if (!target.closest('[data-fnode]')) {
                 setSelectedEdgeId(null);
+                setReplacingEdgeId(null);
               }
             }
           }}
@@ -1269,6 +1641,7 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
             const hit = hitTestEdge(e.clientX - sr.left, e.clientY - sr.top);
             if (hit) {
               e.preventDefault();
+              setSelectedEdgeId(hit);
               setCtxEdge({ edgeId: hit, x: e.clientX, y: e.clientY });
             }
           }}
@@ -1277,13 +1650,106 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
               ? 'cursor-grabbing'
               : spacePressed
                 ? 'cursor-grab'
-                : trimMode
+                : trimMode || dragPipe
                   ? 'cursor-crosshair'
-                  : 'cursor-default'
+                  : hoverEdgeId
+                    ? 'cursor-pointer'
+                    : 'cursor-default'
           }`}
         >
           {/* Flow Pipes Canvas */}
           <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 z-20" />
+
+          {/* Replace Mode Banner */}
+          {replacingEdgeId && (
+            <div
+              data-wire-bar="true"
+              className="absolute top-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2.5 rounded-md border border-amber-500/60 bg-[#1a1408]/95 px-3 py-1.5 shadow-xl backdrop-blur"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
+              <span className="font-mono text-[11px] font-semibold text-amber-200">
+                Replace Mode — drag or click a new Source → Target pin pair
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setReplacingEdgeId(null);
+                  setDragPipe(null);
+                  onStatusMsg('Replace mode cancelled.');
+                }}
+                className="cursor-pointer rounded border border-amber-500/40 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300 hover:bg-amber-500/20"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {/* Floating Selected-Pipe Quick Action Bar */}
+          {selectedEdgeId &&
+            selectedEdgeToolbarPos &&
+            !dragPipe &&
+            !trimMode &&
+            !replacingEdgeId &&
+            (() => {
+              const selEdge = edges.find((ed) => ed.id === selectedEdgeId);
+              if (!selEdge) return null;
+              return (
+                <div
+                  data-wire-bar="true"
+                  style={{ left: selectedEdgeToolbarPos.x, top: selectedEdgeToolbarPos.y }}
+                  className="absolute z-30 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-md border border-sky-500/50 bg-[#0b1322]/95 p-1 shadow-[0_8px_24px_rgba(0,0,0,0.65)] backdrop-blur"
+                >
+                  <button
+                    type="button"
+                    onClick={() => startRewireEdge(selEdge.id, 'from', undefined, true)}
+                    title="Detach & rewire the Source (From) pin"
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-sky-200 transition-colors hover:bg-sky-500/20 hover:text-white"
+                  >
+                    <ArrowLeftRight className="h-3 w-3 text-sky-400" />
+                    Rewire From
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startRewireEdge(selEdge.id, 'to', undefined, true)}
+                    title="Detach & rewire the Target (To) pin"
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/20 hover:text-white"
+                  >
+                    <ArrowLeftRight className="h-3 w-3 text-emerald-400" />
+                    Rewire To
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startReplaceEdge(selEdge.id)}
+                    title="Replace this pipe with a new Source → Target connection"
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/20 hover:text-white"
+                  >
+                    <RefreshCw className="h-3 w-3 text-amber-400" />
+                    Replace
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => recolorEdge(selEdge.id)}
+                    title="Cycle pipe color"
+                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded hover:bg-slate-800"
+                  >
+                    <span
+                      style={{ backgroundColor: selEdge.color }}
+                      className="h-3 w-3 rounded-full border border-white/60"
+                    />
+                  </button>
+                  <div className="mx-0.5 h-4 w-px bg-slate-700" />
+                  <button
+                    type="button"
+                    onClick={() => deleteEdge(selEdge.id, 'delete selected pipe')}
+                    title="Delete this pipe (Del / Double-click)"
+                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 font-mono text-[10.5px] font-semibold text-red-400 transition-colors hover:bg-red-500/20 hover:text-red-200"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Delete
+                  </button>
+                </div>
+              );
+            })()}
 
           {/* Empty State */}
           {nodes.length === 0 && (
@@ -1391,7 +1857,12 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
                           dragPipe.fromDir,
                           node.id,
                           portId,
-                          dir
+                          dir,
+                          {
+                            rewireEdgeId: dragPipe.rewireEdgeId,
+                            rewireColor: dragPipe.rewireColor,
+                            replaceEdgeId: dragPipe.replaceEdgeId,
+                          }
                         );
                         return;
                       }
@@ -1407,6 +1878,7 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
                         startX: e.clientX,
                         startY: e.clientY,
                         clickMode: false,
+                        replaceEdgeId: replacingEdgeId ?? undefined,
                       });
                     }}
                     onMouseUp={(e) => {
@@ -1430,7 +1902,12 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
                         dragPipe.fromDir,
                         node.id,
                         portId,
-                        dir
+                        dir,
+                        {
+                          rewireEdgeId: dragPipe.rewireEdgeId,
+                          rewireColor: dragPipe.rewireColor,
+                          replaceEdgeId: dragPipe.replaceEdgeId,
+                        }
                       );
                     }}
                     onMouseEnter={() => {
@@ -1869,7 +2346,7 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
         <div className="flex shrink-0 items-center justify-between gap-4 border-t border-slate-800 bg-[#0c1320] px-3.5 py-1.5">
           <span className="truncate font-mono text-[11px] text-sky-200">{statusMsg}</span>
           <span className="hidden shrink-0 font-mono text-[10px] text-slate-400 lg:inline">
-            2-finger pinch to zoom · 2-finger drag to navigate · Drag headers to move · Drag or click pins to pipe
+            Drag wire ends to rewire · Double-click wire to delete · Drop on occupied input to replace · Right-click for options
           </span>
         </div>
       </div>
@@ -1878,28 +2355,57 @@ export const FlowDesigner: React.FC<FlowDesignerProps> = ({
       {ctxEdge && (
         <div
           style={{ left: ctxEdge.x + 2, top: ctxEdge.y + 2 }}
-          className="fixed z-50 min-w-[150px] rounded-md border border-slate-700 bg-[#0f172a] py-1 shadow-xl"
+          className="fixed z-50 min-w-[196px] rounded-md border border-slate-700 bg-[#0f172a] py-1 shadow-xl"
         >
           <button
             type="button"
-            onClick={() => {
-              onPushUndo('remove signal pipe');
-              onChangeEdges((prev) => prev.filter((ed) => ed.id !== ctxEdge.edgeId));
-              setCtxEdge(null);
-              setHoverEdgeId(null);
-              if (selectedEdgeId === ctxEdge.edgeId) setSelectedEdgeId(null);
-              onStatusMsg('Removed signal pipe.');
-            }}
-            className="block w-full cursor-pointer px-3.5 py-1.5 text-left text-xs font-medium text-red-400 hover:bg-red-500/15"
+            onClick={() => startRewireEdge(ctxEdge.edgeId, 'from', undefined, true)}
+            className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-sky-300 hover:bg-sky-500/15"
           >
-            Remove this pipe
+            <ArrowLeftRight className="h-3.5 w-3.5" />
+            Rewire source (From end)
           </button>
           <button
             type="button"
-            onClick={() => setCtxEdge(null)}
-            className="block w-full cursor-pointer px-3.5 py-1.5 text-left text-xs text-slate-300 hover:bg-slate-800"
+            onClick={() => startRewireEdge(ctxEdge.edgeId, 'to', undefined, true)}
+            className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-emerald-300 hover:bg-emerald-500/15"
           >
-            Cancel
+            <ArrowLeftRight className="h-3.5 w-3.5" />
+            Rewire target (To end)
+          </button>
+          <button
+            type="button"
+            onClick={() => startReplaceEdge(ctxEdge.edgeId)}
+            className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-amber-300 hover:bg-amber-500/15"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Replace connection
+          </button>
+          <div className="my-1 border-t border-slate-800 px-3.5 py-1.5">
+            <div className="mb-1 font-mono text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+              Pipe Color
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {WIRE_COLORS.slice(0, 8).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => recolorEdge(ctxEdge.edgeId, c)}
+                  style={{ backgroundColor: c }}
+                  aria-label={`Set pipe color ${c}`}
+                  className="h-4 w-4 cursor-pointer rounded-full border border-white/50 transition-transform hover:scale-125"
+                />
+              ))}
+            </div>
+          </div>
+          <div className="my-1 border-t border-slate-800" />
+          <button
+            type="button"
+            onClick={() => deleteEdge(ctxEdge.edgeId, 'remove signal pipe')}
+            className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-1.5 text-left text-xs font-medium text-red-400 hover:bg-red-500/15"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Delete pipe
           </button>
         </div>
       )}
