@@ -1,7 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  Cable,
+  Cpu,
   Download,
+  GitBranch,
   Maximize2,
   Play,
   Plus,
@@ -32,10 +35,17 @@ import {
   parseIcPinId,
   runSimulation,
 } from './engine/simulator';
+import { CompiledCircuit, FLOW_PRESETS } from './engine/flowCompiler';
+import { FlowEdge, FlowNode } from './types/flow';
 import { PatchSocket, SocketHandlers } from './components/PatchSocket';
 import { SevenSegmentPanel } from './components/SevenSegmentUnit';
 import { IcSocketCard } from './components/IcSocketCard';
-import { PinDiagramPanel } from './components/PinDiagramPanel';
+import {
+  HoveredConnectionInfo,
+  HoveredEndpointInfo,
+  PinDiagramPanel,
+} from './components/PinDiagramPanel';
+import { FlowDesigner } from './components/FlowDesigner';
 import { downloadLabSheet } from './utils/exportLabSheet';
 
 interface WireCurve {
@@ -73,7 +83,18 @@ const CLK_FREQS = [0.5, 1, 2, 4, 5, 10, 20];
 const CLK_LABELS = ['CLK', '÷2', '÷4', '÷8'];
 
 export default function App() {
-  // Initial Full Adder lab setup so the bench opens alive and immediately demonstrable
+  // Workspace mode: start on Fusion-style Flow Designer so user can design first, then Quick Implement
+  const [workspaceMode, setWorkspaceMode] = useState<'flow' | 'trainer'>('flow');
+  const [flowNodes, setFlowNodes] = useState<FlowNode[]>(() => FLOW_PRESETS[0].nodes);
+  const [flowEdges, setFlowEdges] = useState<FlowEdge[]>(() => FLOW_PRESETS[0].edges);
+  const [flowUndoStack, setFlowUndoStack] = useState<
+    { desc: string; nodes: FlowNode[]; edges: FlowEdge[] }[]
+  >([]);
+  const [flowShowOutputs, setFlowShowOutputs] = useState(true);
+  const [selectedFlowPresetId, setSelectedFlowPresetId] = useState<string>(FLOW_PRESETS[0].id);
+  const nextFlowIcSeqRef = useRef(1);
+
+  // Initial Full Adder lab setup on the physical Trainer Kit
   const initialExp = useMemo(() => LAB_EXPERIMENTS[1].build(), []);
 
   const [powered, setPowered] = useState(true);
@@ -83,7 +104,7 @@ export default function App() {
   const [inStates, setInStates] = useState<number[]>(initialExp.inStates);
   const [segCommonAnode, setSegCommonAnode] = useState(initialExp.segCommonAnode);
 
-  const [selectedIcCode, setSelectedIcCode] = useState('7408');
+  const [selectedIcCode, setSelectedIcCode] = useState('7486');
   const [selectedExpId, setSelectedExpId] = useState('full_adder');
   const [activeExpTitle, setActiveExpTitle] = useState(LAB_EXPERIMENTS[1].label);
 
@@ -93,7 +114,9 @@ export default function App() {
 
   const [trimMode, setTrimMode] = useState(false);
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
-  const [statusMsg, setStatusMsg] = useState(LAB_EXPERIMENTS[1].instruction);
+  const [statusMsg, setStatusMsg] = useState(
+    'Design your circuit flow with IC blocks, preview live outputs, or click Quick Implement to wire the Trainer Kit.'
+  );
 
   // Clock & Mono-shot Pulser state
   const [clkStates, setClkStates] = useState<number[]>(Array(N_CLK).fill(0));
@@ -102,15 +125,30 @@ export default function App() {
   const [monoPosState, setMonoPosState] = useState(0);
   const [monoNegState, setMonoNegState] = useState(1);
 
-  // Viewport Pan & Zoom
-  const [zoom, setZoom] = useState(0.92);
-  const [pan, setPan] = useState({ x: 16, y: 12 });
+  // Atomic Viewport Pan & Zoom state (prevents stale zoom/pan drift)
+  const [viewport, setViewport] = useState({ zoom: 0.92, x: 16, y: 12 });
+  const zoom = viewport.zoom;
+  const pan = { x: viewport.x, y: viewport.y };
   const [isPanning, setIsPanning] = useState(false);
-  const panStartRef = useRef({ x: 0, y: 0 });
+  const [spacePressed, setSpacePressed] = useState(false);
+  const panStartRef = useRef({ x: 0, y: 0, startClientX: 0, startClientY: 0 });
+  const panMovedRef = useRef(false);
+  const touchPinchRef = useRef<{
+    dist: number;
+    zoom: number;
+    x: number;
+    y: number;
+    midX: number;
+    midY: number;
+  } | null>(null);
+  const touchPanRef = useRef<{ x: number; y: number } | null>(null);
+  const lastTrackpadPanRef = useRef(0);
 
   // Wiring interaction state
   const [dragWire, setDragWire] = useState<DragWireState | null>(null);
   const [hoverWireId, setHoverWireId] = useState<string | null>(null);
+  const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [flowHoveredConn, setFlowHoveredConn] = useState<HoveredConnectionInfo | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ wireId: string; x: number; y: number } | null>(null);
   const [probeTip, setProbeTip] = useState<ProbeTipState | null>(null);
 
@@ -193,7 +231,50 @@ export default function App() {
     });
   };
 
-  // ── Fit View & Zoom ────────────────────────────────────────────────────────
+  // ── Fit View, Clamping & Focal-Point Zoom ──────────────────────────────────
+  const clampViewport = useCallback((nextZoom: number, nextX: number, nextY: number) => {
+    const z = Math.max(0.35, Math.min(2.4, Math.round(nextZoom * 1000) / 1000));
+    const wrap = canvasWrapRef.current;
+    const ch = chassisRef.current;
+    if (!wrap || !ch) return { zoom: z, x: nextX, y: nextY };
+    const wr = wrap.getBoundingClientRect();
+    const bw = (ch.offsetWidth || 1160) * z;
+    const bh = (ch.offsetHeight || 740) * z;
+    const keepVisible = 140;
+    const minX = keepVisible - bw;
+    const maxX = wr.width - keepVisible;
+    const minY = keepVisible - bh;
+    const maxY = wr.height - keepVisible;
+    return {
+      zoom: z,
+      x: Math.max(minX, Math.min(maxX, nextX)),
+      y: Math.max(minY, Math.min(maxY, nextY)),
+    };
+  }, []);
+
+  const zoomAt = useCallback(
+    (deltaOrNext: number, anchor?: { x: number; y: number }, isFactor = false) => {
+      const wrap = canvasWrapRef.current;
+      if (!wrap) return;
+      const wr = wrap.getBoundingClientRect();
+      const ax = anchor ? anchor.x : wr.width / 2;
+      const ay = anchor ? anchor.y : wr.height / 2;
+
+      setProbeTip(null);
+      setCtxMenu(null);
+      setViewport((prev) => {
+        const rawNext = isFactor ? prev.zoom * deltaOrNext : prev.zoom + deltaOrNext;
+        const nextZ = Math.max(0.35, Math.min(2.4, Math.round(rawNext * 1000) / 1000));
+        if (Math.abs(nextZ - prev.zoom) < 0.0005) return prev;
+        const ratio = nextZ / prev.zoom;
+        const nx = ax - (ax - prev.x) * ratio;
+        const ny = ay - (ay - prev.y) * ratio;
+        return clampViewport(nextZ, nx, ny);
+      });
+    },
+    [clampViewport]
+  );
+
   const fitView = useCallback(() => {
     const wrap = canvasWrapRef.current;
     const ch = chassisRef.current;
@@ -201,19 +282,22 @@ export default function App() {
     const wr = wrap.getBoundingClientRect();
     const bw = ch.offsetWidth || 1160;
     const bh = ch.offsetHeight || 740;
-    const s = Math.min((wr.width - 28) / bw, (wr.height - 24) / bh, 1.04);
-    const clamped = Math.max(0.42, Math.round(s * 100) / 100);
-    setZoom(clamped);
-    setPan({
-      x: Math.max(12, Math.round((wr.width - bw * clamped) / 2)),
-      y: Math.max(10, Math.round((wr.height - bh * clamped) / 2)),
+    const padX = 28;
+    const padY = 24;
+    const s = Math.min((wr.width - padX) / bw, (wr.height - padY) / bh, 1.05);
+    const clamped = Math.max(0.35, Math.round(s * 100) / 100);
+    setViewport({
+      zoom: clamped,
+      x: Math.round((wr.width - bw * clamped) / 2),
+      y: Math.round((wr.height - bh * clamped) / 2),
     });
   }, []);
 
   useEffect(() => {
+    if (workspaceMode !== 'trainer') return;
     const t = window.setTimeout(fitView, 60);
     return () => window.clearTimeout(t);
-  }, [fitView, pinPanelOpen]);
+  }, [fitView, pinPanelOpen, workspaceMode]);
 
   // ── Canvas Wire Rendering ──────────────────────────────────────────────────
   const redrawWires = useCallback(() => {
@@ -248,6 +332,8 @@ export default function App() {
       };
     };
 
+    const zScale = Math.max(0.55, Math.min(1.85, zoom));
+
     for (const w of wires) {
       const a = getCenter(w.from);
       const b = getCenter(w.to);
@@ -255,38 +341,50 @@ export default function App() {
 
       const dx = Math.abs(b.x - a.x);
       const dy = Math.abs(b.y - a.y);
-      const sag = Math.min(54, 15 + dx * 0.08 + dy * 0.05);
+      const sag = Math.min(54 * zScale, 15 * zScale + dx * 0.08 + dy * 0.05);
       const cp1x = a.x + (b.x - a.x) * 0.25;
       const cp1y = a.y + sag;
       const cp2x = b.x - (b.x - a.x) * 0.25;
       const cp2y = b.y + sag;
 
       const isHover = w.id === hoverWireId;
+      const isSelected = w.id === selectedWireId;
+      const isEmphasized = isHover || isSelected;
 
-      // Shadow
-      ctx.strokeStyle = 'rgba(0,0,0,0.52)';
-      ctx.lineWidth = isHover || trimMode ? 5 : 4;
+      // Shadow / Selection Glow
       ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y + 2);
-      ctx.bezierCurveTo(cp1x, cp1y + 2, cp2x, cp2y + 2, b.x, b.y + 2);
-      ctx.stroke();
+      if (isSelected) {
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 8.5 * zScale;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(0,0,0,0.52)';
+        ctx.lineWidth = (isHover || trimMode ? 5 : 4) * zScale;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y + 2 * zScale);
+        ctx.bezierCurveTo(cp1x, cp1y + 2 * zScale, cp2x, cp2y + 2 * zScale, b.x, b.y + 2 * zScale);
+        ctx.stroke();
+      }
 
       // Insulated wire jacket
-      ctx.strokeStyle = isHover ? '#ffffff' : w.color;
-      ctx.lineWidth = isHover ? 3.5 : 2.5;
+      ctx.strokeStyle = isSelected ? '#e0f2fe' : isHover ? '#ffffff' : w.color;
+      ctx.lineWidth = (isEmphasized ? 3.5 : 2.5) * zScale;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
       ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, b.x, b.y);
       ctx.stroke();
 
       // Plug terminals
-      ctx.fillStyle = isHover ? '#ffffff' : w.color;
+      ctx.fillStyle = isSelected ? '#38bdf8' : isHover ? '#ffffff' : w.color;
+      const plugR = (isEmphasized ? 3.8 : 3.2) * zScale;
       ctx.beginPath();
-      ctx.arc(a.x, a.y, 3.4, 0, Math.PI * 2);
+      ctx.arc(a.x, a.y, plugR, 0, Math.PI * 2);
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(b.x, b.y, 3.4, 0, Math.PI * 2);
+      ctx.arc(b.x, b.y, plugR, 0, Math.PI * 2);
       ctx.fill();
 
       curves.push({ wireId: w.id, a, b, cp1x, cp1y, cp2x, cp2y });
@@ -298,8 +396,8 @@ export default function App() {
       const a = getCenter(dragWire.from);
       if (a) {
         ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.4;
-        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2.4 * zScale;
+        ctx.setLineDash([6 * zScale, 4 * zScale]);
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(dragWire.mx, dragWire.my);
@@ -307,42 +405,48 @@ export default function App() {
         ctx.setLineDash([]);
       }
     }
-  }, [wires, hoverWireId, trimMode, dragWire]);
+  }, [wires, hoverWireId, selectedWireId, trimMode, dragWire, zoom]);
+
+  // Synchronous layout redraw prevents 1-frame wire lag during zoom & pan
+  useLayoutEffect(() => {
+    if (workspaceMode !== 'trainer') return;
+    redrawWires();
+  }, [redrawWires, viewport, ics, pinPanelOpen, workspaceMode]);
 
   useEffect(() => {
-    const id = window.requestAnimationFrame(redrawWires);
-    return () => window.cancelAnimationFrame(id);
-  }, [redrawWires, zoom, pan, ics, pinPanelOpen]);
-
-  useEffect(() => {
+    if (workspaceMode !== 'trainer') return;
     const wrap = canvasWrapRef.current;
     if (!wrap) return;
     const ro = new ResizeObserver(() => redrawWires());
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [redrawWires]);
+  }, [redrawWires, workspaceMode]);
 
-  const hitTestWire = useCallback((mx: number, my: number): string | null => {
-    const curves = wireCurvesRef.current;
-    for (let idx = curves.length - 1; idx >= 0; idx--) {
-      const { wireId, a, b, cp1x, cp1y, cp2x, cp2y } = curves[idx];
-      for (let t = 0; t <= 1; t += 0.03) {
-        const mt = 1 - t;
-        const bx =
-          mt * mt * mt * a.x +
-          3 * mt * mt * t * cp1x +
-          3 * mt * t * t * cp2x +
-          t * t * t * b.x;
-        const by =
-          mt * mt * mt * a.y +
-          3 * mt * mt * t * cp1y +
-          3 * mt * t * t * cp2y +
-          t * t * t * b.y;
-        if (Math.hypot(bx - mx, by - my) < 8) return wireId;
+  const hitTestWire = useCallback(
+    (mx: number, my: number): string | null => {
+      const curves = wireCurvesRef.current;
+      const hitRadius = Math.max(6, Math.min(13, 8 * zoom));
+      for (let idx = curves.length - 1; idx >= 0; idx--) {
+        const { wireId, a, b, cp1x, cp1y, cp2x, cp2y } = curves[idx];
+        for (let t = 0; t <= 1; t += 0.03) {
+          const mt = 1 - t;
+          const bx =
+            mt * mt * mt * a.x +
+            3 * mt * mt * t * cp1x +
+            3 * mt * t * t * cp2x +
+            t * t * t * b.x;
+          const by =
+            mt * mt * mt * a.y +
+            3 * mt * mt * t * cp1y +
+            3 * mt * t * t * cp2y +
+            t * t * t * b.y;
+          if (Math.hypot(bx - mx, by - my) < hitRadius) return wireId;
+        }
       }
-    }
-    return null;
-  }, []);
+      return null;
+    },
+    [zoom]
+  );
 
   // ── Undo Helper ────────────────────────────────────────────────────────────
   const pushUndo = useCallback(
@@ -358,6 +462,32 @@ export default function App() {
       const last = prev[prev.length - 1];
       setIcs(last.ics);
       setWires(last.wires);
+      setStatusMsg(`Undid: ${last.desc}`);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const pushFlowUndo = useCallback(
+    (desc: string) => {
+      setFlowUndoStack((prev) => [
+        ...prev.slice(-39),
+        {
+          desc,
+          nodes: flowNodes.map((n) => ({ ...n })),
+          edges: flowEdges.map((e) => ({ ...e })),
+        },
+      ]);
+    },
+    [flowNodes, flowEdges]
+  );
+
+  const handleFlowUndo = useCallback(() => {
+    setFlowUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setFlowNodes(last.nodes);
+      setFlowEdges(last.edges);
+      setFlowHoveredConn(null);
       setStatusMsg(`Undid: ${last.desc}`);
       return prev.slice(0, -1);
     });
@@ -393,6 +523,24 @@ export default function App() {
   const handleMountIc = () => {
     const def = IC_DEFS[selectedIcCode];
     if (!def) return;
+    if (workspaceMode === 'flow') {
+      pushFlowUndo(`add ${def.name}`);
+      const seq = nextFlowIcSeqRef.current++;
+      const jitter = ((flowNodes.length * 26) % 120) - 40;
+      const newFlowIc: FlowNode = {
+        id: `fic_${seq}`,
+        kind: 'ic',
+        x: 340 + jitter,
+        y: 120 + jitter,
+        title: `${def.code} ${def.name.split(' ')[1] ?? ''}`.trim(),
+        icType: selectedIcCode,
+      };
+      setFlowNodes((prev) => [...prev, newFlowIc]);
+      setSelectedIcId(null);
+      setFocusedPin(null);
+      setStatusMsg(`Added ${def.full} block to Flow Designer.`);
+      return;
+    }
     pushUndo(`mount ${def.name}`);
     const newId = nextIcIdRef.current++;
     const newIc: MountedIc = { id: newId, type: selectedIcCode };
@@ -401,6 +549,58 @@ export default function App() {
     setFocusedPin(null);
     setStatusMsg(`Mounted IC #${newId}: ${def.full}`);
   };
+
+  const handleLoadFlowPreset = (presetId: string) => {
+    setSelectedFlowPresetId(presetId);
+    const preset = FLOW_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    pushFlowUndo(`load ${preset.label}`);
+    setFlowNodes(preset.nodes.map((n) => ({ ...n })));
+    setFlowEdges(preset.edges.map((e) => ({ ...e })));
+    setActiveExpTitle(preset.label);
+    setStatusMsg(preset.description);
+    const firstIc = preset.nodes.find((n) => n.kind === 'ic' && n.icType);
+    if (firstIc?.icType) {
+      setSelectedIcCode(firstIc.icType);
+      setSelectedIcId(null);
+      setFocusedPin(null);
+    }
+    if (preset.autoStartClock) {
+      setClkRunning(true);
+    } else if (clkRunning) {
+      toggleClock();
+    }
+  };
+
+  const handleQuickImplement = useCallback(
+    (compiled: CompiledCircuit, autoStartClock: boolean) => {
+      pushUndo('quick implement from flow designer');
+      seqStateRef.current = {};
+      const maxId = compiled.ics.reduce((m, c) => Math.max(m, c.id), 0);
+      nextIcIdRef.current = maxId + 1;
+      setIcs(compiled.ics);
+      setWires(compiled.wires);
+      setInStates(compiled.inStates);
+      setSegCommonAnode(true);
+      setPowered(true);
+      setSelectedIcId(compiled.ics[0]?.id ?? null);
+      setFocusedPin(null);
+      setWorkspaceMode('trainer');
+      if (autoStartClock && !clkRunning) {
+        setClkRunning(true);
+      }
+      setStatusMsg(
+        `Quick Implemented ${compiled.ics.length} ICs & ${compiled.wires.length} patch cords onto Trainer Kit (+5V Power ON).`
+      );
+      window.setTimeout(fitView, 80);
+    },
+    [pushUndo, clkRunning, fitView]
+  );
+
+  const handleFlowHoverConnection = useCallback((conn: HoveredConnectionInfo | null) => {
+    setFlowHoveredConn(conn);
+    if (conn?.isSelected) setPinPanelOpen(true);
+  }, []);
 
   const handleRemoveIc = useCallback(
     (id: number) => {
@@ -571,14 +771,161 @@ export default function App() {
     [isPanning, trimMode, dragWire, completeWire, ics]
   );
 
+  // Native non-passive wheel & touch pinch/pan listeners on canvas stage
+  useEffect(() => {
+    if (workspaceMode !== 'trainer') return;
+    const wrap = canvasWrapRef.current;
+    if (!wrap) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = wrap.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      // Trackpad 2-finger pinch (ctrlKey/metaKey) -> focal-point zoom
+      if (e.ctrlKey || e.metaKey) {
+        const clamped = Math.max(-120, Math.min(120, e.deltaY));
+        zoomAt(Math.exp(-clamped * 0.0085), { x: mx, y: my }, true);
+        return;
+      }
+
+      // Detect trackpad 2-finger pan vs discrete desktop mouse wheel
+      const now = performance.now();
+      const absY = Math.abs(e.deltaY);
+      const isDiscreteMouseWheel =
+        e.deltaMode !== 0 ||
+        (e.deltaX === 0 &&
+          !e.shiftKey &&
+          absY >= 80 &&
+          (absY % 40 === 0 || absY % 50 === 0));
+
+      const isTrackpadPan =
+        e.deltaX !== 0 ||
+        e.shiftKey ||
+        !isDiscreteMouseWheel ||
+        now - lastTrackpadPanRef.current < 320;
+
+      if (isTrackpadPan) {
+        if (e.deltaX !== 0 || !isDiscreteMouseWheel) {
+          lastTrackpadPanRef.current = now;
+        }
+        const panDx = e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX;
+        const panDy = e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY;
+        setProbeTip(null);
+        setCtxMenu(null);
+        setViewport((cur) => clampViewport(cur.zoom, cur.x - panDx, cur.y - panDy));
+        return;
+      }
+
+      // Discrete mouse scroll wheel -> focal-point zoom
+      const clampedDelta = Math.max(-140, Math.min(140, e.deltaY));
+      const factor = Math.exp(-clampedDelta * 0.0014);
+      zoomAt(factor, { x: mx, y: my }, true);
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        e.preventDefault();
+        const rect = wrap.getBoundingClientRect();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) / 2 - rect.left;
+        const midY = (t1.clientY + t2.clientY) / 2 - rect.top;
+        setProbeTip(null);
+        setCtxMenu(null);
+        setViewport((cur) => {
+          touchPinchRef.current = { dist: Math.max(1, dist), zoom: cur.zoom, x: cur.x, y: cur.y, midX, midY };
+          return cur;
+        });
+        touchPanRef.current = null;
+      } else if (e.touches.length === 1) {
+        const target = e.target as HTMLElement;
+        const interactive = target.closest('button, input, select, [data-pid]');
+        if (!interactive) {
+          const t = e.touches[0];
+          setViewport((cur) => {
+            touchPanRef.current = { x: t.clientX - cur.x, y: t.clientY - cur.y };
+            return cur;
+          });
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && touchPinchRef.current) {
+        e.preventDefault();
+        const rect = wrap.getBoundingClientRect();
+        const t1 = e.touches[0];
+        const t2 = e.touches[1];
+        const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+        const midX = (t1.clientX + t2.clientX) / 2 - rect.left;
+        const midY = (t1.clientY + t2.clientY) / 2 - rect.top;
+        const p = touchPinchRef.current;
+        const nextZ = Math.max(0.35, Math.min(2.4, p.zoom * (dist / p.dist)));
+        const ratio = nextZ / p.zoom;
+        // Simultaneous 2-finger pinch-zoom + 2-finger pan navigation
+        const nx = midX - (p.midX - p.x) * ratio;
+        const ny = midY - (p.midY - p.y) * ratio;
+        setViewport(clampViewport(nextZ, nx, ny));
+      } else if (e.touches.length === 1 && touchPanRef.current) {
+        e.preventDefault();
+        const t = e.touches[0];
+        const start = touchPanRef.current;
+        setViewport((cur) => clampViewport(cur.zoom, t.clientX - start.x, t.clientY - start.y));
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        touchPinchRef.current = null;
+      }
+      if (e.touches.length === 0 || e.touches.length === 1) {
+        touchPanRef.current = null;
+      }
+    };
+
+    const preventSafariGesture = (e: Event) => e.preventDefault();
+
+    wrap.addEventListener('wheel', onWheel, { passive: false });
+    wrap.addEventListener('touchstart', onTouchStart, { passive: false });
+    wrap.addEventListener('touchmove', onTouchMove, { passive: false });
+    wrap.addEventListener('touchend', onTouchEnd);
+    wrap.addEventListener('touchcancel', onTouchEnd);
+    wrap.addEventListener('gesturestart', preventSafariGesture, { passive: false });
+    wrap.addEventListener('gesturechange', preventSafariGesture, { passive: false });
+    return () => {
+      wrap.removeEventListener('wheel', onWheel);
+      wrap.removeEventListener('touchstart', onTouchStart);
+      wrap.removeEventListener('touchmove', onTouchMove);
+      wrap.removeEventListener('touchend', onTouchEnd);
+      wrap.removeEventListener('touchcancel', onTouchEnd);
+      wrap.removeEventListener('gesturestart', preventSafariGesture);
+      wrap.removeEventListener('gesturechange', preventSafariGesture);
+    };
+  }, [zoomAt, clampViewport, workspaceMode]);
+
   // Global mouse & keyboard listeners
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (isPanning) {
-        setPan({
-          x: e.clientX - panStartRef.current.x,
-          y: e.clientY - panStartRef.current.y,
-        });
+        if (
+          Math.hypot(
+            e.clientX - panStartRef.current.startClientX,
+            e.clientY - panStartRef.current.startClientY
+          ) > 4
+        ) {
+          panMovedRef.current = true;
+        }
+        setProbeTip(null);
+        setViewport((cur) =>
+          clampViewport(
+            cur.zoom,
+            e.clientX - panStartRef.current.x,
+            e.clientY - panStartRef.current.y
+          )
+        );
         return;
       }
       const wrap = canvasWrapRef.current;
@@ -608,53 +955,98 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput = target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName);
+
+      if (e.code === 'Space' && !inInput) {
+        e.preventDefault();
+        setSpacePressed(true);
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        handleUndo();
+        if (workspaceMode === 'flow') {
+          handleFlowUndo();
+        } else {
+          handleUndo();
+        }
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        zoomAt(0.15);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '-') {
+        e.preventDefault();
+        zoomAt(-0.15);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '0') {
+        e.preventDefault();
+        fitView();
       }
       if (e.key === 'Escape') {
         setDragWire(null);
         setTrimMode(false);
         setCtxMenu(null);
+        setSelectedWireId(null);
       }
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        !inInput &&
+        workspaceMode === 'trainer' &&
+        selectedWireId
+      ) {
+        e.preventDefault();
+        pushUndo('delete selected wire');
+        setWires((prev) => prev.filter((w) => w.id !== selectedWireId));
+        setSelectedWireId(null);
+        setHoverWireId(null);
+        setStatusMsg('Removed selected patch wire.');
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpacePressed(false);
     };
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
     };
-  }, [isPanning, dragWire, hitTestWire, handleUndo]);
-
-  const handleCanvasWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    const wrap = canvasWrapRef.current;
-    if (!wrap) return;
-    const rect = wrap.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const delta = e.deltaY > 0 ? -0.07 : 0.07;
-    const nextZoom = Math.max(0.4, Math.min(2.2, Math.round((zoom + delta) * 100) / 100));
-    setPan((prev) => ({
-      x: mx - (mx - prev.x) * (nextZoom / zoom),
-      y: my - (my - prev.y) * (nextZoom / zoom),
-    }));
-    setZoom(nextZoom);
-  };
+  }, [
+    isPanning,
+    dragWire,
+    hitTestWire,
+    handleUndo,
+    handleFlowUndo,
+    clampViewport,
+    zoomAt,
+    fitView,
+    workspaceMode,
+    selectedWireId,
+    pushUndo,
+  ]);
 
   const handleWorkspaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
     setCtxMenu(null);
+    if (panMovedRef.current) {
+      panMovedRef.current = false;
+      return;
+    }
     const wrap = canvasWrapRef.current;
     if (!wrap) return;
+    const wr = wrap.getBoundingClientRect();
     if (trimMode) {
-      const wr = wrap.getBoundingClientRect();
       const hit = hitTestWire(e.clientX - wr.left, e.clientY - wr.top);
       if (hit) {
         pushUndo('trim wire');
         setWires((prev) => prev.filter((w) => w.id !== hit));
         setHoverWireId(null);
+        if (selectedWireId === hit) setSelectedWireId(null);
         setStatusMsg('Patch wire removed.');
       }
       return;
@@ -662,6 +1054,18 @@ export default function App() {
     if (dragWire && dragWire.clickMode && !(e.target as HTMLElement).dataset.pid) {
       setDragWire(null);
       setStatusMsg('Wiring cancelled.');
+      return;
+    }
+    const target = e.target as HTMLElement;
+    if (!target.closest('button, input, select, [data-pid]')) {
+      const hit = hitTestWire(e.clientX - wr.left, e.clientY - wr.top);
+      if (hit) {
+        setSelectedWireId(hit);
+        setPinPanelOpen(true);
+        setStatusMsg('Selected patch wire — inspecting connected pins in Datasheet (Del to remove).');
+      } else {
+        setSelectedWireId(null);
+      }
     }
   };
 
@@ -722,61 +1126,135 @@ export default function App() {
     };
   }, [probeTip, ics, sim, powered, wireCountMap]);
 
+  // Hovered or selected patch cord details for the Trainer Kit datasheet panel
+  const trainerHoveredConn = useMemo<HoveredConnectionInfo | null>(() => {
+    const activeId = hoverWireId ?? selectedWireId;
+    if (!activeId) return null;
+    const w = wires.find((x) => x.id === activeId);
+    if (!w) return null;
+
+    const describeTrainerEnd = (pid: string): HoveredEndpointInfo => {
+      const parsed = parseIcPinId(pid);
+      if (parsed) {
+        const ic = ics.find((c) => c.id === parsed.icId);
+        const def = ic ? IC_DEFS[ic.type] : null;
+        const meta = def?.pinInfo[parsed.pin];
+        if (ic && meta) {
+          return {
+            label: `IC #${ic.id} (${ic.type}) · Pin ${parsed.pin} (${meta.name})`,
+            sublabel: meta.desc,
+            icType: ic.type,
+            icId: ic.id,
+            pinNumber: parsed.pin,
+          };
+        }
+      }
+      return { label: describeSocket(pid, ics) };
+    };
+
+    const evalSocketVal = (pid: string): number | null => {
+      if (!powered) return null;
+      if (pid.startsWith('VCC_')) return 1;
+      if (pid.startsWith('GND_')) return 0;
+      if (pid.startsWith('IN_')) return inStates[parseInt(pid.split('_')[1], 10)] ?? 0;
+      if (pid.startsWith('OUT_')) return sim.outStates[parseInt(pid.split('_')[1], 10)] ?? 0;
+      if (pid.startsWith('CLK_')) return clkStates[parseInt(pid.split('_')[1], 10)] ?? 0;
+      if (pid === 'MONO_P') return monoPosState;
+      if (pid === 'MONO_N') return monoNegState;
+      const parsed = parseIcPinId(pid);
+      if (parsed) return sim.icPinStates[parsed.icId]?.[parsed.pin] ?? 0;
+      return null;
+    };
+
+    const isSelectedOnly = !hoverWireId && selectedWireId === w.id;
+    return {
+      color: w.color,
+      from: describeTrainerEnd(w.from),
+      to: describeTrainerEnd(w.to),
+      signal: evalSocketVal(w.from) ?? evalSocketVal(w.to),
+      isSelected: isSelectedOnly,
+      onClearSelection: isSelectedOnly ? () => setSelectedWireId(null) : undefined,
+    };
+  }, [
+    hoverWireId,
+    selectedWireId,
+    wires,
+    ics,
+    powered,
+    inStates,
+    sim,
+    clkStates,
+    monoPosState,
+    monoNegState,
+  ]);
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0a0f17] text-slate-100">
-      {/* ── Top Workbench Control Bar ── */}
-      <header className="z-50 flex items-center justify-between gap-4 border-b border-slate-800 bg-[#0e1522] px-4 py-2.5">
-        <div className="flex items-center gap-3 overflow-x-auto">
-          {/* Brand Title */}
-          <span className="whitespace-nowrap shrink-0 text-sm font-extrabold tracking-tight text-white">
-            B.Tech IC Trainer
+      {/* ── Top Application Bar (Clean 3-Zone Standard Layout) ── */}
+      <header className="z-50 flex h-13 shrink-0 items-center justify-between gap-5 border-b border-slate-800 bg-[#0e1522] px-5">
+        {/* Zone 1: IC-SIM Brand, Workspace Switcher & Presets */}
+        <div className="flex items-center gap-3.5 shrink-0">
+          <span className="whitespace-nowrap shrink-0 font-mono text-sm font-extrabold tracking-wider text-white">
+            IC-SIM
           </span>
 
-          <div className="h-5 w-px shrink-0 bg-slate-800" />
-
-          {/* IC Library Picker + Mount */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <select
-              aria-label="Select 74xx IC"
-              value={selectedIcCode}
-              onChange={(e) => {
-                setSelectedIcCode(e.target.value);
-                setSelectedIcId(null);
-                setFocusedPin(null);
-              }}
-              className="h-8 max-w-[215px] cursor-pointer rounded border border-slate-700 bg-slate-900 px-2 font-mono text-xs font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
-            >
-              {IC_CATEGORIES.map((cat) => (
-                <optgroup key={cat} label={cat}>
-                  {Object.values(IC_DEFS)
-                    .filter((d) => d.category === cat)
-                    .map((d) => (
-                      <option key={d.code} value={d.code}>
-                        {d.code} — {d.full.split('—')[1]?.trim() ?? d.name}
-                      </option>
-                    ))}
-                </optgroup>
-              ))}
-            </select>
+          {/* Standard Segmented Mode Switcher: Flow Designer | Trainer Kit */}
+          <div className="flex items-center rounded-md border border-slate-700/80 bg-slate-900 p-0.5">
             <button
               type="button"
-              onClick={handleMountIc}
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded bg-sky-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-sky-500"
+              onClick={() => {
+                setWorkspaceMode('flow');
+                setSelectedIcId(null);
+              }}
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-semibold transition-colors ${
+                workspaceMode === 'flow'
+                  ? 'bg-sky-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
             >
-              <Plus className="h-3.5 w-3.5" />
-              Mount IC
+              <GitBranch className="h-3.5 w-3.5" />
+              Flow Designer
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setWorkspaceMode('trainer');
+                setFlowHoveredConn(null);
+                window.setTimeout(fitView, 60);
+              }}
+              className={`inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-semibold transition-colors ${
+                workspaceMode === 'trainer'
+                  ? 'bg-sky-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              <Cpu className="h-3.5 w-3.5" />
+              Trainer Kit
             </button>
           </div>
 
           <div className="h-5 w-px shrink-0 bg-slate-800" />
 
-          {/* Lab Experiment Presets */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {workspaceMode === 'flow' ? (
+            <select
+              aria-label="Load Flow Preset"
+              value={selectedFlowPresetId}
+              onChange={(e) => handleLoadFlowPreset(e.target.value)}
+              className="h-8 w-[225px] cursor-pointer rounded-md border border-slate-700 bg-slate-900 px-2.5 text-xs font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
+            >
+              <option value="">Flow Presets...</option>
+              {FLOW_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          ) : (
             <select
               aria-label="Load B.Tech Lab Experiment"
               value={selectedExpId}
               onChange={(e) => handleLoadExperiment(e.target.value)}
-              className="h-8 max-w-[240px] cursor-pointer rounded border border-slate-700 bg-slate-900 px-2 text-xs font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
+              className="h-8 w-[225px] cursor-pointer rounded-md border border-slate-700 bg-slate-900 px-2.5 text-xs font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
             >
               <option value="">Lab Experiments...</option>
               {LAB_EXPERIMENTS.map((exp) => (
@@ -785,119 +1263,49 @@ export default function App() {
                 </option>
               ))}
             </select>
-          </div>
-
-          <div className="h-5 w-px shrink-0 bg-slate-800" />
-
-          {/* Wiring & Lab Actions */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={undoStack.length === 0}
-              title="Undo (Ctrl+Z)"
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-slate-700 bg-slate-800 px-2.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-              Undo
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDragWire(null);
-                setTrimMode((v) => !v);
-                setStatusMsg((prev) =>
-                  !trimMode ? 'Trim Mode active — click any patch wire to cut.' : prev
-                );
-              }}
-              className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded border px-2.5 text-xs font-semibold transition-colors ${
-                trimMode
-                  ? 'border-amber-400 bg-amber-500 text-slate-950'
-                  : 'border-slate-700 bg-slate-800 text-amber-300 hover:bg-slate-700'
-              }`}
-            >
-              <Scissors className="h-3.5 w-3.5" />
-              Trim Wire
-            </button>
-            <button
-              type="button"
-              onClick={handleClearWires}
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-slate-700 bg-slate-800 px-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-red-500/60 hover:text-red-300"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear Wires
-            </button>
-            <button
-              type="button"
-              onClick={handleResetKit}
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded border border-slate-700 bg-slate-800 px-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-red-500/60 hover:text-red-300"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Right Controls: Strict Lab Mode, Zoom, Pinout Drawer, Export */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Zone 2: 74xx IC Selector + Add/Mount */}
+        <div className="flex items-center gap-2 shrink-0">
+          <select
+            aria-label="Select 74xx IC"
+            value={selectedIcCode}
+            onChange={(e) => {
+              setSelectedIcCode(e.target.value);
+              setSelectedIcId(null);
+              setFocusedPin(null);
+            }}
+            className="h-8 w-[210px] cursor-pointer rounded-md border border-slate-700 bg-slate-900 px-2.5 font-mono text-xs font-medium text-slate-100 focus:border-sky-500 focus:outline-none"
+          >
+            {IC_CATEGORIES.map((cat) => (
+              <optgroup key={cat} label={cat}>
+                {Object.values(IC_DEFS)
+                  .filter((d) => d.category === cat)
+                  .map((d) => (
+                    <option key={d.code} value={d.code}>
+                      {d.code} — {d.full.split('—')[1]?.trim() ?? d.name}
+                    </option>
+                  ))}
+              </optgroup>
+            ))}
+          </select>
           <button
             type="button"
-            onClick={() => {
-              setStrictPower((v) => {
-                const nxt = !v;
-                setStatusMsg(
-                  nxt
-                    ? 'Strict Lab Mode ON — Each IC requires Pin VCC → +5V and Pin GND → 0V.'
-                    : 'Strict Lab Mode OFF — Mounted ICs auto-powered when Trainer Power is ON.'
-                );
-                return nxt;
-              });
-            }}
-            title="Require physical VCC & GND wiring like a real college laboratory"
-            className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded border px-2.5 text-xs font-semibold transition-colors ${
-              strictPower
-                ? 'border-emerald-400 bg-emerald-600 text-white'
-                : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
-            }`}
+            onClick={handleMountIc}
+            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-sky-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-sky-500"
           >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            VCC Check: {strictPower ? 'ON' : 'OFF'}
+            <Plus className="h-3.5 w-3.5" />
+            {workspaceMode === 'flow' ? 'Add IC' : 'Mount IC'}
           </button>
+        </div>
 
-          <div className="flex items-center rounded border border-slate-700 bg-slate-900">
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.max(0.4, Math.round((z - 0.1) * 100) / 100))}
-              aria-label="Zoom out"
-              className="flex h-8 w-7 cursor-pointer items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white"
-            >
-              <ZoomOut className="h-3.5 w-3.5" />
-            </button>
-            <span className="min-w-[40px] text-center font-mono text-[11px] text-slate-300">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => setZoom((z) => Math.min(2.2, Math.round((z + 0.1) * 100) / 100))}
-              aria-label="Zoom in"
-              className="flex h-8 w-7 cursor-pointer items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={fitView}
-              title="Auto-fit trainer kit to screen"
-              className="flex h-8 cursor-pointer items-center border-l border-slate-700 px-2 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
+        {/* Zone 3: Inspector & Export */}
+        <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={() => setPinPanelOpen((v) => !v)}
-            className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded border px-2.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-3 text-xs font-semibold transition-colors ${
               pinPanelOpen
                 ? 'border-sky-500/60 bg-sky-950 text-sky-200'
                 : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
@@ -919,7 +1327,7 @@ export default function App() {
                 experimentTitle: activeExpTitle,
               })
             }
-            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded bg-emerald-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
+            className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-emerald-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
           >
             <Download className="h-3.5 w-3.5" />
             Lab Sheet
@@ -927,37 +1335,203 @@ export default function App() {
         </div>
       </header>
 
-      {/* ── Main Split Workspace ── */}
+      {/* ── Main Workbench Body: Active View (Flow Designer or Trainer Kit) + Right Inspector ── */}
       <div className="relative flex flex-1 overflow-hidden">
-        {/* Interactive Bench Stage */}
-        <div
-          ref={canvasWrapRef}
-          onWheel={handleCanvasWheel}
-          onClick={handleWorkspaceClick}
-          onContextMenu={handleWorkspaceContextMenu}
-          onMouseDown={(e) => {
-            if (e.button === 1 || (e.button === 0 && e.altKey)) {
-              e.preventDefault();
-              setIsPanning(true);
-              panStartRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
-            }
-          }}
-          className={`bench-grid relative flex-1 overflow-hidden ${
-            isPanning ? 'cursor-grabbing' : trimMode ? 'cursor-crosshair' : 'cursor-default'
-          }`}
+        {workspaceMode === 'flow' ? (
+          <FlowDesigner
+            nodes={flowNodes}
+            edges={flowEdges}
+            onChangeNodes={setFlowNodes}
+            onChangeEdges={setFlowEdges}
+            onSelectIcType={(icType, pin) => {
+              if (icType) {
+                setSelectedIcCode(icType);
+                setSelectedIcId(null);
+              }
+              if (pin !== undefined) setFocusedPin(pin);
+            }}
+            onQuickImplement={handleQuickImplement}
+            onNewFlow={() => {
+              if (flowNodes.length > 0 || flowEdges.length > 0) {
+                pushFlowUndo('new blank flow');
+              }
+              setFlowNodes([]);
+              setFlowEdges([]);
+              setSelectedFlowPresetId('');
+              setFocusedPin(null);
+              setFlowHoveredConn(null);
+              if (clkRunning) toggleClock();
+              setStatusMsg('New blank design flow created. Add 74xx ICs above or Switch, Clock, LED blocks from the left rail.');
+            }}
+            onHoverConnection={handleFlowHoverConnection}
+            canUndo={flowUndoStack.length > 0}
+            onPushUndo={pushFlowUndo}
+            onUndo={handleFlowUndo}
+            showOutputs={flowShowOutputs}
+            onToggleShowOutputs={() => setFlowShowOutputs((v) => !v)}
+            clkRunning={clkRunning}
+            onToggleClock={toggleClock}
+            clkFreqIdx={clkFreqIdx}
+            onChangeClkFreqIdx={setClkFreqIdx}
+            clkStates={clkStates}
+            monoPosState={monoPosState}
+            monoNegState={monoNegState}
+            onSetMonoPos={setMonoPosState}
+            onSetMonoNeg={setMonoNegState}
+            statusMsg={statusMsg}
+            onStatusMsg={setStatusMsg}
+          />
+        ) : (
+          <>
+        {/* Left Vertical Tool Dock (Standard CAD / Circuit Editor Placement) */}
+        <nav
+          aria-label="Workbench tools"
+          className="z-40 flex w-[64px] shrink-0 flex-col items-center gap-1.5 border-r border-slate-800 bg-[#0d1420] px-1.5 py-3"
         >
-          {/* Floating Live Guidance Strip (compact, single line) */}
-          <div className="pointer-events-none absolute top-2.5 left-3 right-3 z-40 flex items-center justify-between gap-4">
-            <div className="pointer-events-auto max-w-[760px] truncate rounded border border-slate-700/90 bg-[#0d1420]/95 px-3 py-1 font-mono text-[11px] text-sky-200 shadow-md">
-              {statusMsg}
-            </div>
-            <div className="hidden rounded border border-slate-800 bg-[#0d1420]/90 px-2.5 py-1 font-mono text-[10px] text-slate-400 xl:block">
-              Click or Drag sockets to patch · Right-click wire to cut · Alt+Drag to pan
-            </div>
-          </div>
+          {/* Mode Tools */}
+          <button
+            type="button"
+            onClick={() => {
+              setTrimMode(false);
+              setStatusMsg('Wire mode active — click or drag between any two sockets to connect.');
+            }}
+            title="Wire / Patch Mode (Esc)"
+            className={`flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-[10px] font-semibold transition-colors ${
+              !trimMode
+                ? 'bg-sky-600/20 text-sky-300 ring-1 ring-sky-500/50'
+                : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+            }`}
+          >
+            <Cable className="h-4 w-4" />
+            <span>Wire</span>
+          </button>
 
-          {/* Wire Canvas Overlay */}
-          <canvas
+          <button
+            type="button"
+            onClick={() => {
+              setDragWire(null);
+              setTrimMode((v) => {
+                const next = !v;
+                setStatusMsg(
+                  next
+                    ? 'Trim mode active — click any patch wire to cut it.'
+                    : 'Wire mode active — click or drag sockets to patch.'
+                );
+                return next;
+              });
+            }}
+            title="Trim Wire Mode — click individual wires to cut"
+            className={`flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-[10px] font-semibold transition-colors ${
+              trimMode
+                ? 'bg-amber-500 text-slate-950'
+                : 'text-slate-400 hover:bg-slate-800 hover:text-amber-300'
+            }`}
+          >
+            <Scissors className="h-4 w-4" />
+            <span>Trim</span>
+          </button>
+
+          <div className="my-1 h-px w-8 bg-slate-800" />
+
+          {/* Edit & Clear Actions */}
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            title="Undo last action (Ctrl+Z)"
+            className="flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-[10px] font-medium text-slate-300 transition-colors hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <Undo2 className="h-4 w-4" />
+            <span>Undo</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleClearWires}
+            disabled={wires.length === 0}
+            title="Clear all patch wires (keeps mounted ICs)"
+            className="flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-[10px] font-medium text-slate-300 transition-colors hover:bg-red-950/60 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <Trash2 className="h-4 w-4" />
+            <span>Clear</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleResetKit}
+            title="Reset entire trainer kit (removes ICs, wires & switches)"
+            className="flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-[10px] font-medium text-slate-300 transition-colors hover:bg-red-950/60 hover:text-red-300"
+          >
+            <RotateCcw className="h-4 w-4" />
+            <span>Reset</span>
+          </button>
+
+          {/* Bottom-pinned Lab Validation Mode */}
+          <div className="mt-auto flex w-full flex-col items-center gap-1.5 border-t border-slate-800 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setStrictPower((v) => {
+                  const nxt = !v;
+                  setStatusMsg(
+                    nxt
+                      ? 'Strict Lab Mode ON — Each IC requires Pin VCC → +5V and Pin GND → 0V.'
+                      : 'Strict Lab Mode OFF — Mounted ICs auto-powered when Trainer Power is ON.'
+                  );
+                  return nxt;
+                });
+              }}
+              title="Toggle strict VCC & GND pin wiring check"
+              className={`flex w-full cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-[10px] font-semibold transition-colors ${
+                strictPower
+                  ? 'bg-emerald-600/25 text-emerald-300 ring-1 ring-emerald-500/60'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+              }`}
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>{strictPower ? 'VCC ON' : 'VCC'}</span>
+            </button>
+          </div>
+        </nav>
+
+        {/* Interactive Bench Column (Unobstructed Stage + Slim Bottom Bench Bar) */}
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div
+            ref={canvasWrapRef}
+            onClick={handleWorkspaceClick}
+            onContextMenu={handleWorkspaceContextMenu}
+            onMouseDown={(e) => {
+              const target = e.target as HTMLElement;
+              const isInteractive = !!target.closest('button, input, select, [data-pid]');
+              const wantsPan =
+                e.button === 1 ||
+                (e.button === 0 && (e.altKey || spacePressed)) ||
+                (e.button === 0 && !trimMode && !dragWire && !isInteractive);
+              if (wantsPan) {
+                e.preventDefault();
+                panMovedRef.current = false;
+                setIsPanning(true);
+                setCtxMenu(null);
+                panStartRef.current = {
+                  x: e.clientX - pan.x,
+                  y: e.clientY - pan.y,
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                };
+              }
+            }}
+            className={`bench-grid relative flex-1 touch-none overflow-hidden ${
+              isPanning
+                ? 'cursor-grabbing'
+                : spacePressed
+                  ? 'cursor-grab'
+                  : trimMode
+                    ? 'cursor-crosshair'
+                    : 'cursor-default'
+            }`}
+          >
+            {/* Wire Canvas Overlay */}
+            <canvas
             ref={canvasRef}
             className="pointer-events-none absolute inset-0 z-30"
           />
@@ -1432,20 +2006,75 @@ export default function App() {
               </div>
             </div>
           </div>
+
+          {/* Standard Bottom-Left Canvas Viewport Zoom HUD */}
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="absolute bottom-3 left-3 z-40 flex items-center rounded-md border border-slate-700/90 bg-[#0d1420]/95 shadow-lg backdrop-blur-sm"
+          >
+            <button
+              type="button"
+              onClick={() => zoomAt(-0.15)}
+              title="Zoom out (Ctrl + −)"
+              aria-label="Zoom out"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-l-md text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={fitView}
+              title="Reset & fit view (Ctrl + 0)"
+              className="flex h-8 min-w-[48px] cursor-pointer items-center justify-center border-x border-slate-800 px-1.5 font-mono text-[11px] font-medium text-slate-200 transition-colors hover:bg-slate-800 hover:text-white"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => zoomAt(0.15)}
+              title="Zoom in (Ctrl + +)"
+              aria-label="Zoom in"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={fitView}
+              title="Fit trainer board to screen"
+              aria-label="Fit to screen"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-r-md border-l border-slate-800 text-slate-300 transition-colors hover:bg-slate-800 hover:text-white"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          </div>
+
+          {/* Slim Non-Overlapping Bottom Guidance Strip */}
+          <div className="flex shrink-0 items-center justify-between gap-4 border-t border-slate-800 bg-[#0c1320] px-3.5 py-1.5">
+            <span className="truncate font-mono text-[11px] text-sky-200">{statusMsg}</span>
+            <span className="hidden shrink-0 font-mono text-[10px] text-slate-400 lg:inline">
+              2-finger pinch to zoom · 2-finger drag or Space+Drag to navigate · Click or Drag sockets to wire
+            </span>
+          </div>
         </div>
+          </>
+        )}
 
         {/* ── Right Side Panel: Interactive IC Pinout Diagram & Datasheet ── */}
         <PinDiagramPanel
           open={pinPanelOpen}
           onClose={() => setPinPanelOpen(false)}
-          selectedIc={selectedIcObj}
+          selectedIc={workspaceMode === 'trainer' ? selectedIcObj : null}
           previewType={selectedIcCode}
           focusedPin={focusedPin}
           onFocusPin={setFocusedPin}
           powered={powered}
           poweredOk={selectedIcObj ? !!sim.icPoweredOk[selectedIcObj.id] : false}
           pinStates={selectedIcObj ? sim.icPinStates[selectedIcObj.id] ?? {} : {}}
-          onAutoWirePower={handleAutoWirePower}
+          onAutoWirePower={workspaceMode === 'trainer' ? handleAutoWirePower : undefined}
+          hoveredConnection={workspaceMode === 'flow' ? flowHoveredConn : trainerHoveredConn}
         />
       </div>
 
