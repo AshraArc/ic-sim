@@ -6,7 +6,7 @@ It combines a node-based circuit flow designer with a visual trainer kit: mount 
 
 ## Using IC-SIM
 
-IC-SIM is designed to be used as a web app in a modern browser. Once the app is hosted, users can open its URL and use the simulator directly—no local installation or account is required. Circuit simulation runs in the browser; this repository contains the source code and instructions for running a development copy.
+Use the live app at **[ic-sim-ten.vercel.app](https://ic-sim-ten.vercel.app)** in a modern browser—no local installation is required. Circuit simulation runs in the browser; this repository contains the source code and instructions for running a development copy.
 
 ## Features
 
